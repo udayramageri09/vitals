@@ -35,6 +35,9 @@ export type CheckQueue = Queue<CheckJob>;
 export function createCheckQueue(connection: Redis): CheckQueue {
   return new Queue<CheckJob>(CHECK_QUEUE, {
     connection,
+    // The check sends a command as soon as it connects. If that one fails,
+    // this queue would never work again, even with Redis back.
+    skipVersionCheck: true,
     defaultJobOptions: {
       removeOnComplete: { age: KEEP_FINISHED_SECONDS },
       removeOnFail: { age: KEEP_FINISHED_SECONDS },

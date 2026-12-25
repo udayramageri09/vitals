@@ -134,6 +134,10 @@ export class DueSet {
     });
   }
 
+  pendingCount(): Promise<number> {
+    return this.#redis.zcard(PENDING);
+  }
+
   /** Call this only once the jobs of these runs are safely queued. */
   async clearPending(runs: Run[]): Promise<void> {
     if (runs.length > 0) await this.#redis.zrem(PENDING, ...runs.map(runId));
