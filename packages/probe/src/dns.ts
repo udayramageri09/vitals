@@ -26,8 +26,10 @@ export async function resolveHost(
 
   const start = performance.now();
   // One per check: cancel() stops every lookup its resolver is running.
-  // A lost packet is sent again after about a second. The tries are enough to
-  // outlast the longest deadline (30 s), so the signal always ends the wait.
+  // A lost packet is sent again after 1 or 2 seconds: the library only looks
+  // for expired queries once a second, and can just miss one. The tries are
+  // enough to outlast the longest deadline (30 s), so the signal always ends
+  // the wait.
   const resolver = new Resolver({ timeout: 1000, tries: 10 });
   if (dnsServers) resolver.setServers(dnsServers);
 

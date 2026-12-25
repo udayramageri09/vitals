@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, beforeEach, expect, test } from 'vitest';
+import { afterAll, beforeAll, beforeEach, expect, test, vi } from 'vitest';
 import { startDnsServer } from '../test/dns-server.ts';
 import { resolveHost } from './dns.ts';
 
@@ -94,19 +94,39 @@ test('a server error is dns_failed, asked once', async () => {
   expect(server.queries).toEqual(['A broken.test']);
 });
 
-// 1500 ms is after the library's first retry, so this also shows that a
-// retry doesn't end the wait early or make it longer.
-test.each(['silent.test', 'silent-ipv6.test'])(
-  'no answer for %s is dns_timeout at the deadline',
-  async (host) => {
-    const result = await resolve(host, AbortSignal.timeout(1500));
+// The first retry goes out after 1 or 2 seconds (see dns.ts), so wait for the
+// retry itself, not a fixed time, and only then reach the deadline. This shows
+// that a retry doesn't end the wait early, and that the deadline still does.
+test.each([
+  ['silent.test', 'A silent.test'],
+  ['silent-ipv6.test', 'AAAA silent-ipv6.test'],
+])(
+  'no answer for %s is dns_timeout at the deadline, after a retry',
+  async (host, query) => {
+    const deadline = new AbortController();
+    let done = false;
+    const lookup = resolve(host, deadline.signal).finally(() => {
+      done = true;
+    });
+    await vi.waitFor(
+      () => {
+        const sent = server.queries.filter((received) => received === query);
+        expect(sent.length).toBeGreaterThan(1);
+      },
+      { timeout: 4000, interval: 10 },
+    );
+    expect(done).toBe(false);
+
+    const abortedAt = performance.now();
+    deadline.abort();
+    const result = await lookup;
 
     expect(result).toMatchObject({ ok: false, failureReason: 'dns_timeout' });
-    expect(result.ms).toBeGreaterThan(1450);
-    expect(result.ms).toBeLessThan(1900);
-    const lastQuery = server.queries.at(-1);
-    const sent = server.queries.filter((query) => query === lastQuery);
-    expect(sent.length).toBeGreaterThan(1);
+    // The wait before the retry is counted. A retry never goes out sooner.
+    expect(result.ms).toBeGreaterThan(950);
+    // The library's next try is at least a second away, so this end came from
+    // the deadline.
+    expect(performance.now() - abortedAt).toBeLessThan(500);
   },
 );
 
