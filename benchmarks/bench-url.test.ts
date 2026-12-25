@@ -1,5 +1,5 @@
 import { expect, test } from 'vitest';
-import { checkBenchUrl } from './bench-url.ts';
+import { checkBenchRedisUrl, checkBenchUrl } from './bench-url.ts';
 
 test('accepts vitals_bench on this machine', () => {
   const url = 'postgresql://user:password@127.0.0.1:5434/vitals_bench';
@@ -38,5 +38,18 @@ test.each(['host=db.example.com', 'port=5432'])(
 test('rejects a missing URL', () => {
   expect(() => checkBenchUrl(undefined)).toThrow(
     'BENCH_DATABASE_URL is not set',
+  );
+});
+
+test('accepts only Redis database 14 on this machine', () => {
+  const url = 'redis://127.0.0.1:6379/14';
+  expect(checkBenchRedisUrl(url)).toBe(url);
+  for (const database of ['', '/0', '/15']) {
+    expect(() =>
+      checkBenchRedisUrl(`redis://127.0.0.1:6379${database}`),
+    ).toThrow('BENCH_REDIS_URL: refusing to use database');
+  }
+  expect(() => checkBenchRedisUrl('redis://10.0.0.5/14')).toThrow(
+    'refusing to use host',
   );
 });

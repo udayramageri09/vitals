@@ -9,11 +9,16 @@ export function connectTestRedis(): Redis {
 }
 
 /** Empties the test Redis database. Call it before each test. */
-export async function resetRedis(redis: Redis): Promise<void> {
+export function resetRedis(redis: Redis): Promise<void> {
+  return emptyRedis(redis, 15);
+}
+
+/** Empties one Redis database, if the connection really uses that one. */
+export async function emptyRedis(redis: Redis, allowed: number): Promise<void> {
   // Ask the server: SELECT could have moved this connection elsewhere.
   const info = await redis.client('INFO');
   const database = / db=(\d+) /.exec(info)?.[1];
-  if (database !== '15') {
+  if (database !== String(allowed)) {
     throw new Error(`Refusing to empty Redis database ${database}.`);
   }
   await redis.flushdb();
