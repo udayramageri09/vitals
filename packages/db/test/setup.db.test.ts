@@ -67,10 +67,6 @@ test('reset handles a table name that needs quotes', async () => {
 });
 
 test('reset empties tables but keeps the migration history', async () => {
-  // Real migrations arrive later in this module, so the table may not exist.
-  await db.$executeRaw`
-    CREATE TABLE IF NOT EXISTS _prisma_migrations (
-      id text PRIMARY KEY, checksum text NOT NULL, migration_name text NOT NULL)`;
   await db.$executeRaw`
     INSERT INTO _prisma_migrations (id, checksum, migration_name)
     VALUES ('reset-test', 'x', 'reset-test')`;

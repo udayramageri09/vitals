@@ -6,6 +6,7 @@
   "exports": "./src/index.ts",
   "scripts": {
     "generate": "prisma generate",
+    "migrate": "node --env-file=../../.env scripts/migrate-dev.ts",
     "typecheck": "tsc"
   },
   "dependencies": {
