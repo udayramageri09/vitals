@@ -1,7 +1,7 @@
 {
   "addByHand": {
-    "power": "plugged in or battery?",
-    "otherLoad": "other apps?"
+    "power": "plugged in",
+    "otherLoad": "not recorded"
   },
   "conditions": {
     "date": "2026-12-25T19:28:01.496Z",
