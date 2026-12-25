@@ -11,6 +11,13 @@ export const CHECK_QUEUE = 'checks';
  */
 const KEEP_FINISHED_SECONDS = 5 * 60;
 
+/**
+ * A job that has been running for this long is stuck. A check takes 30 s at
+ * most, and BullMQ needs a minute or two to give a dead worker's job to
+ * another worker.
+ */
+const STUCK_MS = 5 * 60 * 1000;
+
 /** Most jobs sent to Redis at once. */
 const BATCH_SIZE = 500;
 /** Most batches per call. The rest stays pending for the next tick. */
@@ -43,13 +50,14 @@ export function createCheckQueue(connection: Redis): CheckQueue {
 export async function queuePending(
   dueSet: DueSet,
   queue: CheckQueue,
+  now = new Date(),
 ): Promise<{ queued: number; busy: number }> {
   let queued = 0;
   let busy = 0;
   for (let batch = 0; batch < MAX_BATCHES; batch++) {
     const runs = await dueSet.pending(BATCH_SIZE);
     if (runs.length === 0) break;
-    const added = await addJobs(queue, runs);
+    const added = await addJobs(queue, runs, now);
     await dueSet.clearPending(runs);
     queued += added;
     busy += runs.length - added;
@@ -63,7 +71,29 @@ export async function queuePending(
  * others were ignored, because an earlier job of that monitor isn't finished.
  * Throws if Redis refused any of them, although it may have added the rest.
  */
-export async function addJobs(queue: CheckQueue, runs: Run[]): Promise<number> {
+export async function addJobs(
+  queue: CheckQueue,
+  runs: Run[],
+  now = new Date(),
+): Promise<number> {
+  const blocked = await tryAddJobs(queue, runs);
+  // A stuck job would block its monitor for ever, so don't wait for it.
+  const released: Run[] = [];
+  await Promise.all(
+    blocked.map(async ({ run, blockedBy }) => {
+      if (await releaseIfStuck(queue, blockedBy, now)) released.push(run);
+    }),
+  );
+  const stillBlocked =
+    released.length > 0 ? await tryAddJobs(queue, released) : [];
+  return runs.length - blocked.length + released.length - stillBlocked.length;
+}
+
+/** Returns the runs that were ignored, with the ID of the unfinished job. */
+async function tryAddJobs(
+  queue: CheckQueue,
+  runs: Run[],
+): Promise<{ run: Run; blockedBy: string }[]> {
   const jobs = await queue.addBulk(
     runs.map((run) => ({
       name: 'check',
@@ -80,5 +110,33 @@ export async function addJobs(queue: CheckQueue, runs: Run[]): Promise<number> {
     })),
   );
   // For an ignored job, BullMQ returns the ID of the earlier one.
-  return jobs.filter((job, i) => job.id === runId(runs[i]!)).length;
+  return runs.flatMap((run, i) => {
+    const id = jobs[i]!.id!;
+    return id === runId(run) ? [] : [{ run, blockedBy: id }];
+  });
+}
+
+/**
+ * Lets a monitor have a new job if its unfinished one is stuck. A job that is
+ * still waiting is not stuck, however old it is: the workers are behind, or
+ * none is running.
+ */
+async function releaseIfStuck(
+  queue: CheckQueue,
+  jobId: string,
+  now: Date,
+): Promise<boolean> {
+  const job = await queue.getJob(jobId);
+  // It finished or vanished just now, so the monitor is free again.
+  if (!job) return true;
+  const state = await job.getState();
+  const stuck =
+    // Running for too long, for example in a worker that hangs.
+    (state === 'active' && now.getTime() - (job.processedOn ?? 0) > STUCK_MS) ||
+    // In none of BullMQ's lists, so no worker will ever take it.
+    state === 'unknown';
+  if (!stuck) return false;
+  // This does nothing if the monitor already has a newer job.
+  await job.removeDeduplicationKey();
+  return true;
 }
