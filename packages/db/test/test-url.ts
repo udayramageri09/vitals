@@ -6,34 +6,46 @@ export interface TestTarget {
 
 const LOCAL_HOSTS = ['localhost', '127.0.0.1', '[::1]'];
 
-/** Throws unless the URL points at a local database made for tests. */
-export function checkTestUrl(value: string | undefined): TestTarget {
+/**
+ * Throws unless the URL points at a database on this machine whose name is
+ * allowed. For anything that drops or empties a whole database.
+ */
+export function checkLocalUrl(
+  variable: string,
+  value: string | undefined,
+  allowedName: RegExp,
+): TestTarget {
   if (!value) {
-    throw new Error('TEST_DATABASE_URL is not set. Add it to .env.');
+    throw new Error(`${variable} is not set. Add it to .env.`);
   }
   if (!URL.canParse(value)) {
-    throw new Error('TEST_DATABASE_URL is not a valid URL.');
+    throw new Error(`${variable} is not a valid URL.`);
   }
   const url = new URL(value);
 
   if (!['postgresql:', 'postgres:'].includes(url.protocol)) {
-    throw new Error('TEST_DATABASE_URL must start with postgresql://.');
+    throw new Error(`${variable} must start with postgresql://.`);
   }
   // pg lets ?host= and ?port= override the host and port in the URL, so a
   // local-looking URL could connect somewhere else.
   if (url.search) {
-    throw new Error('TEST_DATABASE_URL must not have query parameters.');
+    throw new Error(`${variable} must not have query parameters.`);
   }
   if (!LOCAL_HOSTS.includes(url.hostname)) {
-    throw new Error(`Refusing to run tests on host "${url.hostname}".`);
+    throw new Error(`${variable}: refusing to use host "${url.hostname}".`);
   }
   const database = url.pathname.slice(1);
-  if (!/^[a-z0-9_]+_test$/.test(database)) {
+  if (!allowedName.test(database)) {
     throw new Error(
-      `Refusing to run tests on database "${database}": the name must match ^[a-z0-9_]+_test$.`,
+      `${variable}: refusing to use database "${database}": the name must match ${allowedName.source}.`,
     );
   }
   return { url: url.href, database };
+}
+
+/** Throws unless the URL points at a local database made for tests. */
+export function checkTestUrl(value: string | undefined): TestTarget {
+  return checkLocalUrl('TEST_DATABASE_URL', value, /^[a-z0-9_]+_test$/);
 }
 
 export function testTarget(): TestTarget {

@@ -24,6 +24,7 @@
     "postinstall": "npm run generate --workspace @vitals/db",
     "db:migrate": "npm run migrate --workspace @vitals/db --",
     "db:partitions": "npm run partitions --workspace @vitals/db",
+    "bench:partitions": "node --env-file=.env benchmarks/partitions.ts",
     "lint": "eslint . --max-warnings 0 && prettier --check .",
     "format": "prettier --write .",
     "typecheck": "tsc && npm run typecheck --workspaces",

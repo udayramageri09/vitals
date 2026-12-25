@@ -24,7 +24,7 @@ test.each(['db.example.com', '10.0.0.5', 'localhost.example.com', ''])(
   'rejects host "%s"',
   (host) => {
     expect(() => checkTestUrl(`postgresql://${host}/vitals_test`)).toThrow(
-      'Refusing to run tests on host',
+      'refusing to use host',
     );
   },
 );
@@ -50,7 +50,7 @@ test.each([
   '',
 ])('rejects database name "%s"', (name) => {
   expect(() => checkTestUrl(`postgresql://localhost:5434/${name}`)).toThrow(
-    'Refusing to run tests on database',
+    'refusing to use database',
   );
 });
 
