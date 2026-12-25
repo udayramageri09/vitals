@@ -25,6 +25,7 @@
     "db:migrate": "npm run migrate --workspace @vitals/db --",
     "db:partitions": "npm run partitions --workspace @vitals/db",
     "bench:partitions": "node --env-file=.env benchmarks/partitions.ts",
+    "worker": "npm run start --workspace @vitals/worker",
     "lint": "eslint . --max-warnings 0 && prettier --check .",
     "format": "prettier --write .",
     "typecheck": "tsc && npm run typecheck --workspaces",
