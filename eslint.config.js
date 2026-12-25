@@ -4,7 +4,12 @@ import { defineConfig, globalIgnores } from 'eslint/config';
 import tseslint from 'typescript-eslint';
 
 export default defineConfig(
-  globalIgnores(['**/dist/', '**/.next/', '**/coverage/']),
+  globalIgnores([
+    '**/dist/',
+    '**/.next/',
+    '**/coverage/',
+    'packages/db/src/generated/',
+  ]),
   js.configs.recommended,
   {
     // Rules that use type information, e.g. catching a missing await.

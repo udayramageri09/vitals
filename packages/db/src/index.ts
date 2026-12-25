@@ -1,2 +1,3 @@
-// Placeholder until this package gets its first real feature.
+export { createDb, type Db } from './client.ts';
+
 export const packageName: string = '@vitals/db';
