@@ -5,5 +5,8 @@
   "type": "module",
   "dependencies": {
     "@vitals/db": "*"
+  },
+  "scripts": {
+    "typecheck": "tsc"
   }
 }

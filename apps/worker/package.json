@@ -7,5 +7,8 @@
     "@vitals/alerts": "*",
     "@vitals/db": "*",
     "@vitals/probe": "*"
+  },
+  "scripts": {
+    "typecheck": "tsc"
   }
 }
