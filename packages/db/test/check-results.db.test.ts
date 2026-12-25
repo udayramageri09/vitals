@@ -1,6 +1,6 @@
 import { afterAll, beforeAll, beforeEach, expect, test } from 'vitest';
 import { createDb } from '../src/index.ts';
-import { runPrisma } from './prisma.ts';
+import { schemaDiff } from './prisma.ts';
 import { resetDatabase } from './reset.ts';
 import { testTarget } from './test-url.ts';
 
@@ -175,18 +175,12 @@ test(
   'Prisma would not remove the partitions',
   { timeout: 30_000 },
   async () => {
-    const diff = [
-      ...['migrate', 'diff', '--from-config-datasource'],
-      ...['--to-schema', 'prisma/schema.prisma', '--script'],
-    ];
-    expect(await runPrisma(diff, target)).toContain(
-      'This is an empty migration',
-    );
+    expect(await schemaDiff(target)).toContain('This is an empty migration');
 
     // The same command does want to remove an ordinary table it doesn't know.
     await db.$executeRaw`CREATE TABLE stray (id int)`;
     try {
-      expect(await runPrisma(diff, target)).toContain('DROP TABLE "stray"');
+      expect(await schemaDiff(target)).toContain('DROP TABLE "stray"');
     } finally {
       await db.$executeRaw`DROP TABLE stray`;
     }

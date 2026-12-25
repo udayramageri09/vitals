@@ -19,3 +19,14 @@ export async function runPrisma(
   });
   return stdout;
 }
+
+/** The SQL Prisma would run to make the database match schema.prisma. */
+export function schemaDiff(target: TestTarget): Promise<string> {
+  return runPrisma(
+    [
+      ...['migrate', 'diff', '--from-config-datasource'],
+      ...['--to-schema', 'prisma/schema.prisma', '--script'],
+    ],
+    target,
+  );
+}

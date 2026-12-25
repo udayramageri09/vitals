@@ -4,10 +4,14 @@ import { PrismaClient } from './generated/client.ts';
 export type Db = PrismaClient;
 
 /** Creates a client. It connects on the first query, not here. */
-export function createDb(connectionString: string): Db {
+export function createDb(
+  connectionString: string,
+  options: { maxConnections?: number } = {},
+): Db {
   return new PrismaClient({
     adapter: new PrismaPg({
       connectionString: withUtcSession(connectionString),
+      max: options.maxConnections,
     }),
   });
 }

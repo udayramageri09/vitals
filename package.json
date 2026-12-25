@@ -23,6 +23,7 @@
   "scripts": {
     "postinstall": "npm run generate --workspace @vitals/db",
     "db:migrate": "npm run migrate --workspace @vitals/db --",
+    "db:partitions": "npm run partitions --workspace @vitals/db",
     "lint": "eslint . --max-warnings 0 && prettier --check .",
     "format": "prettier --write .",
     "typecheck": "tsc && npm run typecheck --workspaces",
