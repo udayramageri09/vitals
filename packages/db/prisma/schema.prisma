@@ -17,6 +17,9 @@ datasource db {
 //   incidents_closed_after_opened_check  closed_at is not before opened_at
 //   incidents_one_open_key               partial unique index: one open
 //                                        incident per monitor
+//   check_results_failure_reason_check   failure_reason is null only when ok
+//   check_results PARTITION BY RANGE     one partition per UTC day; the
+//                                        partitions are not in migrations
 
 enum MonitorType {
   http
@@ -54,6 +57,7 @@ model Monitor {
   createdAt       DateTime    @default(now()) @map("created_at") @db.Timestamptz(3)
 
   user      User       @relation(fields: [userId], references: [id], onDelete: Cascade)
+  results   CheckResult[]
   incidents Incident[]
 
   @@index([userId])
@@ -75,4 +79,30 @@ model Incident {
 
   @@index([monitorId, openedAt])
   @@map("incidents")
+}
+
+model CheckResult {
+  monitorId     Int       @map("monitor_id")
+  // When the check was due, including jitter. A retry must reuse it.
+  scheduledAt   DateTime  @map("scheduled_at") @db.Timestamptz(3)
+  // When it really began. The difference is the scheduler's drift.
+  startedAt     DateTime  @map("started_at") @db.Timestamptz(3)
+  ok            Boolean
+  failureReason String?   @map("failure_reason")
+  // Always set: a failed check also took time.
+  totalMs       Int       @map("total_ms")
+  // Null when the check never got to that stage, or has no such stage.
+  // For example, a failed DNS lookup has no TCP, TLS or HTTP values.
+  dnsMs         Int?      @map("dns_ms")
+  tcpMs         Int?      @map("tcp_ms")
+  tlsMs         Int?      @map("tls_ms")
+  ttfbMs        Int?      @map("ttfb_ms")
+  statusCode    Int?      @map("status_code") @db.SmallInt
+  certExpiresAt DateTime? @map("cert_expires_at") @db.Timestamptz(3)
+
+  monitor Monitor @relation(fields: [monitorId], references: [id], onDelete: Cascade)
+
+  // Also the unique rule: one result per monitor and scheduled time.
+  @@id([monitorId, scheduledAt])
+  @@map("check_results")
 }

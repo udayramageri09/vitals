@@ -38,7 +38,8 @@ async function createMonitor(
 test('the rules that Prisma cannot express are in the database', async () => {
   const checks = await db.$queryRaw`
     SELECT conname::text AS name FROM pg_constraint
-    WHERE contype = 'c' AND connamespace = 'public'::regnamespace
+    WHERE contype = 'c' AND conrelid IN (
+      'monitors'::regclass, 'incidents'::regclass, 'check_results'::regclass)
     ORDER BY 1`;
   const partialIndexes = await db.$queryRaw`
     SELECT indexrelid::regclass::text AS name, indisunique AS "isUnique"
@@ -46,6 +47,7 @@ test('the rules that Prisma cannot express are in the database', async () => {
       AND indrelid = 'incidents'::regclass`;
 
   expect(checks).toEqual([
+    { name: 'check_results_failure_reason_check' },
     { name: 'incidents_closed_after_opened_check' },
     { name: 'monitors_interval_check' },
     { name: 'monitors_timeout_check' },

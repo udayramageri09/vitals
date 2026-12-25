@@ -1,11 +1,6 @@
-import { execFile } from 'node:child_process';
-import { fileURLToPath } from 'node:url';
-import { promisify } from 'node:util';
 import { createDb } from '../src/index.ts';
+import { runPrisma } from './prisma.ts';
 import { testTarget, type TestTarget } from './test-url.ts';
-
-const run = promisify(execFile);
-const packageDir = fileURLToPath(new URL('..', import.meta.url));
 
 /** Drops the test database if it exists and creates it empty. */
 export async function recreateDatabase(target: TestTarget): Promise<void> {
@@ -29,10 +24,5 @@ export async function recreateDatabase(target: TestTarget): Promise<void> {
 export default async function setup(): Promise<void> {
   const target = testTarget();
   await recreateDatabase(target);
-  // prisma.config.ts reads DATABASE_URL. For this one command it is the
-  // test URL that passed the check above.
-  await run('npx', ['--no-install', 'prisma', 'migrate', 'deploy'], {
-    cwd: packageDir,
-    env: { ...process.env, DATABASE_URL: target.url },
-  });
+  await runPrisma(['migrate', 'deploy'], target);
 }
