@@ -1,0 +1,38 @@
+{
+  "addByHand": {
+    "power": "plugged in or battery?",
+    "otherLoad": "other apps?"
+  },
+  "conditions": {
+    "date": "2026-12-25T19:30:04.054Z",
+    "cpu": "Intel(R) Core(TM) Ultra 5 125H",
+    "cpuThreads": 18,
+    "memoryGb": 7.475,
+    "os": "Linux 6.18.58.1-microsoft-standard-WSL2",
+    "node": "v26.15.1",
+    "redis": {
+      "version": "8.12.2",
+      "save": "3600 1 300 100 60 10000",
+      "appendonly": "no"
+    }
+  },
+  "size": {
+    "runs": 3,
+    "monitors": 10000,
+    "everySeconds": 60,
+    "warmUpMinutes": 1,
+    "minutes": 5
+  },
+  "notes": [
+    "Redis is emptied with FLUSHDB while the worker runs. The container is not restarted.",
+    "rebuildMs is until the schedule holds every monitor again. allQueuedAgainMs is until each of them has had a new job, which is spread over one interval on purpose."
+  ],
+  "keysRightAfterEmptying": 0,
+  "monitorsBefore": 10000,
+  "monitorsBack": 10000,
+  "monitorsLost": 0,
+  "rebuildMs": 76,
+  "allQueuedAgainMs": 59799,
+  "mostRunsInOneSecond": 167,
+  "workerErrors": []
+}
