@@ -1,4 +1,3 @@
-import { subscribe, unsubscribe } from 'node:diagnostics_channel';
 import { once } from 'node:events';
 import {
   createServer,
@@ -7,15 +6,9 @@ import {
   type Socket,
 } from 'node:net';
 import { setTimeout as sleep } from 'node:timers/promises';
-import {
-  afterAll,
-  afterEach,
-  beforeAll,
-  beforeEach,
-  expect,
-  test,
-} from 'vitest';
+import { afterAll, beforeAll, expect, test } from 'vitest';
 import { startSilentServer } from '../test/silent-server.ts';
+import { trackSockets } from '../test/track-sockets.ts';
 import { connectTcp } from './tcp.ts';
 
 // Loopback addresses. Only 127.0.0.1 has a working server; on the same port,
@@ -39,20 +32,7 @@ afterAll(async () => {
   await silentServer.close();
 });
 
-// Node announces every client socket it creates, so none can be missed.
-let sockets: Socket[] = [];
-const record = (message: unknown) => {
-  sockets.push((message as { socket: Socket }).socket);
-};
-beforeEach(() => {
-  sockets = [];
-  subscribe('net.client.socket', record);
-});
-afterEach(() => {
-  unsubscribe('net.client.socket', record);
-  // Every test must leave its sockets closed.
-  expect(sockets.filter((socket) => !socket.destroyed)).toEqual([]);
-});
+const sockets = trackSockets();
 
 function connectWithin(timeoutMs: number, addresses: string[]) {
   return connectTcp(addresses, port, {
