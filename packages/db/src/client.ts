@@ -12,6 +12,8 @@ export function createDb(
     adapter: new PrismaPg({
       connectionString: withUtcSession(connectionString),
       max: options.maxConnections,
+      // Without this, a server that never answers would block for ever.
+      connectionTimeoutMillis: 10_000,
     }),
   });
 }

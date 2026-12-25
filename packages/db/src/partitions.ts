@@ -24,6 +24,8 @@ export interface PartitionJobOptions {
 export interface PartitionJobResult {
   created: string[];
   dropped: string[];
+  /** True if results can be saved today. */
+  todayReady: boolean;
   /** True if everything worked and enough future days exist. */
   ok: boolean;
 }
@@ -52,6 +54,7 @@ export async function maintainPartitions(
   const created: string[] = [];
   const dropped: string[] = [];
   let ok = true;
+  let todayReady = false;
 
   const fail = (message: string) => {
     ok = false;
@@ -91,7 +94,7 @@ export async function maintainPartitions(
 
   if (created.length > 0) log.info(`Partitions created: ${created.join(', ')}`);
   if (dropped.length > 0) log.info(`Partitions dropped: ${dropped.join(', ')}`);
-  return { created, dropped, ok };
+  return { created, dropped, todayReady, ok };
 
   async function createMissing() {
     const existing = await listPartitions(db);
@@ -167,6 +170,7 @@ export async function maintainPartitions(
 
   async function checkDaysAhead() {
     const existing = await listPartitions(db);
+    todayReady = hasDay(existing, today);
     const missing: string[] = [];
     for (let ahead = 0; ahead <= MIN_DAYS_AHEAD; ahead++) {
       const day = addDays(today, ahead);
