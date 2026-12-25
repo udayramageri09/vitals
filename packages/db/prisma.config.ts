@@ -1,7 +1,10 @@
 import { defineConfig } from 'prisma/config';
 
-// Generating the client needs no database. The connection URL is added
-// here with the first migration.
 export default defineConfig({
   schema: 'prisma/schema.prisma',
+  datasource: {
+    // Not Prisma's env(): that throws when the variable is missing, and
+    // npm ci generates the client with no database URL set.
+    url: process.env.DATABASE_URL,
+  },
 });

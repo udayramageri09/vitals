@@ -24,7 +24,8 @@
     "postinstall": "npm run generate --workspace @vitals/db",
     "lint": "eslint . --max-warnings 0 && prettier --check .",
     "format": "prettier --write .",
-    "typecheck": "npm run typecheck --workspaces",
-    "test": "vitest run"
+    "typecheck": "tsc && npm run typecheck --workspaces",
+    "test": "vitest run",
+    "test:unit": "vitest run --project unit"
   }
 }
