@@ -1,2 +1,9 @@
-// Placeholder until this package gets its first real feature.
+export type {
+  FailureReason,
+  ProbeInput,
+  ProbeOptions,
+  ProbeResult,
+  TargetType,
+} from './types.ts';
+
 export const packageName: string = '@vitals/probe';
