@@ -2,15 +2,19 @@ import { existsSync, readFileSync } from 'node:fs';
 import { parseEnv } from 'node:util';
 import { defineConfig } from 'vitest/config';
 
-// Take one value from .env, not the whole file: tests must never see the
-// dev DATABASE_URL. A value already in the environment wins, as in CI.
+// Take only the test values from .env, not the whole file: tests must never
+// see the dev URLs. A value already in the environment wins, as in CI.
 const envFile = new URL('.env', import.meta.url);
-if (!process.env.TEST_DATABASE_URL && existsSync(envFile)) {
-  const { TEST_DATABASE_URL } = parseEnv(readFileSync(envFile, 'utf8'));
-  if (TEST_DATABASE_URL) process.env.TEST_DATABASE_URL = TEST_DATABASE_URL;
+const fromFile = existsSync(envFile)
+  ? parseEnv(readFileSync(envFile, 'utf8'))
+  : {};
+for (const name of ['TEST_DATABASE_URL', 'TEST_REDIS_URL']) {
+  const value = process.env[name] || fromFile[name];
+  if (value) process.env[name] = value;
 }
-// Also remove one that was exported in the shell.
+// Also remove any that were exported in the shell.
 delete process.env.DATABASE_URL;
+delete process.env.REDIS_URL;
 
 const ignored = ['**/node_modules/**', '**/dist/**', '**/.next/**'];
 
@@ -30,7 +34,8 @@ export default defineConfig({
           include: ['**/*.db.test.ts'],
           exclude: ignored,
           globalSetup: 'packages/db/test/global-setup.ts',
-          // The files share one database, so run them one at a time.
+          // The files share one Postgres and one Redis database, so run
+          // them one at a time.
           fileParallelism: false,
         },
       },

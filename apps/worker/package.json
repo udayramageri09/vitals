@@ -6,7 +6,8 @@
   "dependencies": {
     "@vitals/alerts": "*",
     "@vitals/db": "*",
-    "@vitals/probe": "*"
+    "@vitals/probe": "*",
+    "ioredis": "6.2.0"
   },
   "scripts": {
     "typecheck": "tsc"
