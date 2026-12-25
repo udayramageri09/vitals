@@ -144,7 +144,10 @@ export class DueSet {
   }
 }
 
-/** The same run always has the same ID, so it can't be queued twice. */
+/**
+ * The same run always has the same ID, so BullMQ ignores a second job for it
+ * while the first one still exists.
+ */
 export function runId({ monitorId, scheduledAt }: Run): string {
   return `${monitorId}-${scheduledAt.getTime()}`;
 }
