@@ -2,9 +2,9 @@
 
 Real-time, latency-aware uptime monitoring with public status pages.
 
-**Status: early development.** Only the project setup exists so far: the
-workspaces, code checks, CI, and a local Postgres and Redis. Nothing
-monitors a website yet.
+**Status: early development.** The project setup and the database exist so
+far: tables for users, monitors, check results and incidents, with check
+results split into one partition per day. Nothing monitors a website yet.
 
 ## What you need
 
@@ -21,7 +21,12 @@ nvm install                  # installs and uses the version in .nvmrc
 npm ci
 cp .env.example .env         # dummy values, for local use only
 docker compose up -d --wait  # returns once both services are healthy
+npm run db:migrate           # creates the tables and the first partitions
 ```
+
+If you cloned the repo earlier, run `npm ci` again and copy any new lines
+from `.env.example` into your `.env`. The database tests need
+`TEST_DATABASE_URL`.
 
 Postgres is on port **5434** instead of the usual 5432, so it doesn't
 clash with a Postgres already installed on your machine. Redis is on its
@@ -32,11 +37,36 @@ usual port, 6379. Both accept connections only from your own machine.
 ```bash
 npm run lint       # ESLint, then a Prettier format check
 npm run typecheck  # TypeScript, in every workspace
-npm test           # Vitest
+npm test           # Vitest, all tests; needs the Postgres container
+npm run test:unit  # only the tests that need no database or Docker
 ```
 
-CI runs the same three on every pull request. To fix formatting, run
-`npm run format`.
+The database tests delete and recreate their own database, `vitals_test`.
+They refuse to run on a database whose name doesn't end in `_test`, or on
+another machine.
+
+CI runs lint, typecheck and all the tests on every pull request. To fix
+formatting, run `npm run format`.
+
+## Database
+
+```bash
+npm run db:migrate     # applies new migrations, then runs the partition job
+npm run db:partitions  # runs only the partition job
+```
+
+Both print the host and database name first. `db:migrate` is for
+development only. If it asks to reset the database, that deletes all your
+data, so read the message before you agree.
+
+The partition job creates partitions for today and the next 7 days (UTC),
+and drops the ones older than 30 days. A check result can't be saved on a
+day that has no partition. **Nothing runs the job daily yet**, so run
+`npm run db:partitions` yourself if you haven't migrated for a week.
+
+`npm run bench:partitions` measures the partitions with about 1 million
+rows, in a separate database that it deletes afterwards. The saved results
+are in [`benchmarks/results`](benchmarks/results).
 
 ## Stopping the containers
 
@@ -47,8 +77,8 @@ docker compose down -v  # also deletes the database, for good
 
 ## What's in the repo
 
-Every app and package is a placeholder for now. This is what each one is
-planned to do:
+Only `packages/db` and `benchmarks` have real code so far. The rest are
+placeholders:
 
 | Folder            | Purpose                                                             |
 | ----------------- | ------------------------------------------------------------------- |
@@ -57,4 +87,5 @@ planned to do:
 | `apps/web`        | Planned: dashboard and public status pages                          |
 | `packages/probe`  | Planned: checks one site and times each stage (DNS, TCP, TLS, HTTP) |
 | `packages/alerts` | Planned: decides when a site is down and when to alert              |
-| `packages/db`     | Planned: database schema, migrations and queries                    |
+| `packages/db`     | Database schema, migrations, client and partition job               |
+| `benchmarks`      | Partition benchmark and its saved results                           |
