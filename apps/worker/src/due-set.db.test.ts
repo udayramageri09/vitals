@@ -15,7 +15,10 @@ const redis = connectTestRedis();
 const dueSet = new DueSet(redis);
 
 beforeEach(() => resetRedis(redis));
-afterAll(() => redis.quit());
+afterAll(async () => {
+  await resetRedis(redis);
+  await redis.quit();
+});
 
 function monitors(count: number, intervalSeconds: number) {
   return Array.from({ length: count }, (_, i) => ({

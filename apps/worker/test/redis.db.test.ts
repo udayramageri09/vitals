@@ -6,6 +6,7 @@ const redis = connectTestRedis();
 beforeEach(() => resetRedis(redis));
 
 afterAll(async () => {
+  await resetRedis(redis);
   await redis.quit();
 });
 
