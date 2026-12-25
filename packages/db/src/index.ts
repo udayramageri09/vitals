@@ -1,2 +1,8 @@
-// Placeholder until this package gets its first real feature.
+export { createDb, type Db } from './client.ts';
+export {
+  maintainPartitions,
+  type PartitionJobOptions,
+  type PartitionJobResult,
+} from './partitions.ts';
+
 export const packageName: string = '@vitals/db';

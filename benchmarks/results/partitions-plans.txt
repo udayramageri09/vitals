@@ -1,0 +1,260 @@
+== chart24h
+SELECT * FROM check_results WHERE monitor_id = 1 AND scheduled_at >= '2026-11-29T18:00:00.000Z'::timestamptz AND scheduled_at < '2026-11-30T18:00:00.000Z'::timestamptz ORDER BY scheduled_at
+
+Sort  (cost=1184.71..1191.90 rows=2877 width=62) (actual time=0.824..0.918 rows=2880.00 loops=1)
+  Sort Key: check_results.scheduled_at
+  Sort Method: quicksort  Memory: 344kB
+  Buffers: shared hit=442
+  ->  Append  (cost=21.32..1019.42 rows=2877 width=62) (actual time=0.035..0.573 rows=2880.00 loops=1)
+        Buffers: shared hit=442
+        ->  Bitmap Heap Scan on check_results_20261129 check_results_1  (cost=21.32..476.14 rows=708 width=62) (actual time=0.034..0.114 rows=720.00 loops=1)
+              Recheck Cond: ((monitor_id = 1) AND (scheduled_at >= '2026-11-29 18:00:00+00'::timestamp with time zone) AND (scheduled_at < '2026-11-30 18:00:00+00'::timestamp with time zone))
+              Heap Blocks: exact=108
+              Buffers: shared hit=112
+              ->  Bitmap Index Scan on check_results_20261129_pkey  (cost=0.00..21.14 rows=708 width=0) (actual time=0.022..0.022 rows=720.00 loops=1)
+                    Index Cond: ((monitor_id = 1) AND (scheduled_at >= '2026-11-29 18:00:00+00'::timestamp with time zone) AND (scheduled_at < '2026-11-30 18:00:00+00'::timestamp with time zone))
+                    Index Searches: 1
+                    Buffers: shared hit=4
+        ->  Bitmap Heap Scan on check_results_20261130 check_results_2  (cost=63.94..528.90 rows=2169 width=62) (actual time=0.084..0.310 rows=2160.00 loops=1)
+              Recheck Cond: ((monitor_id = 1) AND (scheduled_at >= '2026-11-29 18:00:00+00'::timestamp with time zone) AND (scheduled_at < '2026-11-30 18:00:00+00'::timestamp with time zone))
+              Heap Blocks: exact=320
+              Buffers: shared hit=330
+              ->  Bitmap Index Scan on check_results_20261130_pkey  (cost=0.00..63.40 rows=2169 width=0) (actual time=0.053..0.053 rows=2160.00 loops=1)
+                    Index Cond: ((monitor_id = 1) AND (scheduled_at >= '2026-11-29 18:00:00+00'::timestamp with time zone) AND (scheduled_at < '2026-11-30 18:00:00+00'::timestamp with time zone))
+                    Index Searches: 1
+                    Buffers: shared hit=10
+Planning Time: 0.090 ms
+Execution Time: 1.088 ms
+
+== chart24h, pruning off
+SELECT * FROM check_results WHERE monitor_id = 1 AND scheduled_at >= '2026-11-29T18:00:00.000Z'::timestamptz AND scheduled_at < '2026-11-30T18:00:00.000Z'::timestamptz ORDER BY scheduled_at
+
+Sort  (cost=1419.55..1426.82 rows=2907 width=62) (actual time=1.231..1.461 rows=2880.00 loops=1)
+  Sort Key: check_results.scheduled_at
+  Sort Method: quicksort  Memory: 344kB
+  Buffers: shared hit=498
+  ->  Append  (cost=0.29..1252.32 rows=2907 width=62) (actual time=0.243..0.945 rows=2880.00 loops=1)
+        Buffers: shared hit=498
+        ->  Index Scan using check_results_20261101_pkey on check_results_20261101 check_results_1  (cost=0.29..8.31 rows=1 width=62) (actual time=0.012..0.012 rows=0.00 loops=1)
+              Index Cond: ((monitor_id = 1) AND (scheduled_at >= '2026-11-29 18:00:00+00'::timestamp with time zone) AND (scheduled_at < '2026-11-30 18:00:00+00'::timestamp with time zone))
+              Index Searches: 1
+              Buffers: shared hit=2
+        ->  Index Scan using check_results_20261102_pkey on check_results_20261102 check_results_2  (cost=0.29..8.31 rows=1 width=62) (actual time=0.010..0.010 rows=0.00 loops=1)
+              Index Cond: ((monitor_id = 1) AND (scheduled_at >= '2026-11-29 18:00:00+00'::timestamp with time zone) AND (scheduled_at < '2026-11-30 18:00:00+00'::timestamp with time zone))
+              Index Searches: 1
+              Buffers: shared hit=2
+        ->  Index Scan using check_results_20261103_pkey on check_results_20261103 check_results_3  (cost=0.29..8.31 rows=1 width=62) (actual time=0.007..0.007 rows=0.00 loops=1)
+              Index Cond: ((monitor_id = 1) AND (scheduled_at >= '2026-11-29 18:00:00+00'::timestamp with time zone) AND (scheduled_at < '2026-11-30 18:00:00+00'::timestamp with time zone))
+              Index Searches: 1
+              Buffers: shared hit=2
+        ->  Index Scan using check_results_20261104_pkey on check_results_20261104 check_results_4  (cost=0.29..8.31 rows=1 width=62) (actual time=0.006..0.006 rows=0.00 loops=1)
+              Index Cond: ((monitor_id = 1) AND (scheduled_at >= '2026-11-29 18:00:00+00'::timestamp with time zone) AND (scheduled_at < '2026-11-30 18:00:00+00'::timestamp with time zone))
+              Index Searches: 1
+              Buffers: shared hit=2
+        ->  Index Scan using check_results_20261105_pkey on check_results_20261105 check_results_5  (cost=0.29..8.31 rows=1 width=62) (actual time=0.006..0.006 rows=0.00 loops=1)
+              Index Cond: ((monitor_id = 1) AND (scheduled_at >= '2026-11-29 18:00:00+00'::timestamp with time zone) AND (scheduled_at < '2026-11-30 18:00:00+00'::timestamp with time zone))
+              Index Searches: 1
+              Buffers: shared hit=2
+        ->  Index Scan using check_results_20261106_pkey on check_results_20261106 check_results_6  (cost=0.29..8.31 rows=1 width=62) (actual time=0.006..0.006 rows=0.00 loops=1)
+              Index Cond: ((monitor_id = 1) AND (scheduled_at >= '2026-11-29 18:00:00+00'::timestamp with time zone) AND (scheduled_at < '2026-11-30 18:00:00+00'::timestamp with time zone))
+              Index Searches: 1
+              Buffers: shared hit=2
+        ->  Index Scan using check_results_20261107_pkey on check_results_20261107 check_results_7  (cost=0.29..8.31 rows=1 width=62) (actual time=0.007..0.007 rows=0.00 loops=1)
+              Index Cond: ((monitor_id = 1) AND (scheduled_at >= '2026-11-29 18:00:00+00'::timestamp with time zone) AND (scheduled_at < '2026-11-30 18:00:00+00'::timestamp with time zone))
+              Index Searches: 1
+              Buffers: shared hit=2
+        ->  Index Scan using check_results_20261108_pkey on check_results_20261108 check_results_8  (cost=0.29..8.31 rows=1 width=62) (actual time=0.007..0.007 rows=0.00 loops=1)
+              Index Cond: ((monitor_id = 1) AND (scheduled_at >= '2026-11-29 18:00:00+00'::timestamp with time zone) AND (scheduled_at < '2026-11-30 18:00:00+00'::timestamp with time zone))
+              Index Searches: 1
+              Buffers: shared hit=2
+        ->  Index Scan using check_results_20261109_pkey on check_results_20261109 check_results_9  (cost=0.29..8.31 rows=1 width=62) (actual time=0.007..0.007 rows=0.00 loops=1)
+              Index Cond: ((monitor_id = 1) AND (scheduled_at >= '2026-11-29 18:00:00+00'::timestamp with time zone) AND (scheduled_at < '2026-11-30 18:00:00+00'::timestamp with time zone))
+              Index Searches: 1
+              Buffers: shared hit=2
+        ->  Index Scan using check_results_20261110_pkey on check_results_20261110 check_results_10  (cost=0.29..8.31 rows=1 width=62) (actual time=0.007..0.007 rows=0.00 loops=1)
+              Index Cond: ((monitor_id = 1) AND (scheduled_at >= '2026-11-29 18:00:00+00'::timestamp with time zone) AND (scheduled_at < '2026-11-30 18:00:00+00'::timestamp with time zone))
+              Index Searches: 1
+              Buffers: shared hit=2
+        ->  Index Scan using check_results_20261111_pkey on check_results_20261111 check_results_11  (cost=0.29..8.31 rows=1 width=62) (actual time=0.007..0.007 rows=0.00 loops=1)
+              Index Cond: ((monitor_id = 1) AND (scheduled_at >= '2026-11-29 18:00:00+00'::timestamp with time zone) AND (scheduled_at < '2026-11-30 18:00:00+00'::timestamp with time zone))
+              Index Searches: 1
+              Buffers: shared hit=2
+        ->  Index Scan using check_results_20261112_pkey on check_results_20261112 check_results_12  (cost=0.29..8.31 rows=1 width=62) (actual time=0.007..0.007 rows=0.00 loops=1)
+              Index Cond: ((monitor_id = 1) AND (scheduled_at >= '2026-11-29 18:00:00+00'::timestamp with time zone) AND (scheduled_at < '2026-11-30 18:00:00+00'::timestamp with time zone))
+              Index Searches: 1
+              Buffers: shared hit=2
+        ->  Index Scan using check_results_20261113_pkey on check_results_20261113 check_results_13  (cost=0.29..8.31 rows=1 width=61) (actual time=0.009..0.009 rows=0.00 loops=1)
+              Index Cond: ((monitor_id = 1) AND (scheduled_at >= '2026-11-29 18:00:00+00'::timestamp with time zone) AND (scheduled_at < '2026-11-30 18:00:00+00'::timestamp with time zone))
+              Index Searches: 1
+              Buffers: shared hit=2
+        ->  Index Scan using check_results_20261114_pkey on check_results_20261114 check_results_14  (cost=0.29..8.31 rows=1 width=62) (actual time=0.007..0.007 rows=0.00 loops=1)
+              Index Cond: ((monitor_id = 1) AND (scheduled_at >= '2026-11-29 18:00:00+00'::timestamp with time zone) AND (scheduled_at < '2026-11-30 18:00:00+00'::timestamp with time zone))
+              Index Searches: 1
+              Buffers: shared hit=2
+        ->  Index Scan using check_results_20261115_pkey on check_results_20261115 check_results_15  (cost=0.29..8.31 rows=1 width=62) (actual time=0.007..0.007 rows=0.00 loops=1)
+              Index Cond: ((monitor_id = 1) AND (scheduled_at >= '2026-11-29 18:00:00+00'::timestamp with time zone) AND (scheduled_at < '2026-11-30 18:00:00+00'::timestamp with time zone))
+              Index Searches: 1
+              Buffers: shared hit=2
+        ->  Index Scan using check_results_20261116_pkey on check_results_20261116 check_results_16  (cost=0.29..8.31 rows=1 width=62) (actual time=0.007..0.007 rows=0.00 loops=1)
+              Index Cond: ((monitor_id = 1) AND (scheduled_at >= '2026-11-29 18:00:00+00'::timestamp with time zone) AND (scheduled_at < '2026-11-30 18:00:00+00'::timestamp with time zone))
+              Index Searches: 1
+              Buffers: shared hit=2
+        ->  Index Scan using check_results_20261117_pkey on check_results_20261117 check_results_17  (cost=0.29..8.31 rows=1 width=62) (actual time=0.008..0.009 rows=0.00 loops=1)
+              Index Cond: ((monitor_id = 1) AND (scheduled_at >= '2026-11-29 18:00:00+00'::timestamp with time zone) AND (scheduled_at < '2026-11-30 18:00:00+00'::timestamp with time zone))
+              Index Searches: 1
+              Buffers: shared hit=2
+        ->  Index Scan using check_results_20261118_pkey on check_results_20261118 check_results_18  (cost=0.29..8.31 rows=1 width=62) (actual time=0.009..0.009 rows=0.00 loops=1)
+              Index Cond: ((monitor_id = 1) AND (scheduled_at >= '2026-11-29 18:00:00+00'::timestamp with time zone) AND (scheduled_at < '2026-11-30 18:00:00+00'::timestamp with time zone))
+              Index Searches: 1
+              Buffers: shared hit=2
+        ->  Index Scan using check_results_20261119_pkey on check_results_20261119 check_results_19  (cost=0.29..8.31 rows=1 width=62) (actual time=0.007..0.007 rows=0.00 loops=1)
+              Index Cond: ((monitor_id = 1) AND (scheduled_at >= '2026-11-29 18:00:00+00'::timestamp with time zone) AND (scheduled_at < '2026-11-30 18:00:00+00'::timestamp with time zone))
+              Index Searches: 1
+              Buffers: shared hit=2
+        ->  Index Scan using check_results_20261120_pkey on check_results_20261120 check_results_20  (cost=0.29..8.31 rows=1 width=62) (actual time=0.006..0.006 rows=0.00 loops=1)
+              Index Cond: ((monitor_id = 1) AND (scheduled_at >= '2026-11-29 18:00:00+00'::timestamp with time zone) AND (scheduled_at < '2026-11-30 18:00:00+00'::timestamp with time zone))
+              Index Searches: 1
+              Buffers: shared hit=2
+        ->  Index Scan using check_results_20261121_pkey on check_results_20261121 check_results_21  (cost=0.29..8.31 rows=1 width=62) (actual time=0.007..0.007 rows=0.00 loops=1)
+              Index Cond: ((monitor_id = 1) AND (scheduled_at >= '2026-11-29 18:00:00+00'::timestamp with time zone) AND (scheduled_at < '2026-11-30 18:00:00+00'::timestamp with time zone))
+              Index Searches: 1
+              Buffers: shared hit=2
+        ->  Index Scan using check_results_20261122_pkey on check_results_20261122 check_results_22  (cost=0.29..8.31 rows=1 width=62) (actual time=0.007..0.007 rows=0.00 loops=1)
+              Index Cond: ((monitor_id = 1) AND (scheduled_at >= '2026-11-29 18:00:00+00'::timestamp with time zone) AND (scheduled_at < '2026-11-30 18:00:00+00'::timestamp with time zone))
+              Index Searches: 1
+              Buffers: shared hit=2
+        ->  Index Scan using check_results_20261123_pkey on check_results_20261123 check_results_23  (cost=0.29..8.31 rows=1 width=62) (actual time=0.008..0.008 rows=0.00 loops=1)
+              Index Cond: ((monitor_id = 1) AND (scheduled_at >= '2026-11-29 18:00:00+00'::timestamp with time zone) AND (scheduled_at < '2026-11-30 18:00:00+00'::timestamp with time zone))
+              Index Searches: 1
+              Buffers: shared hit=2
+        ->  Index Scan using check_results_20261124_pkey on check_results_20261124 check_results_24  (cost=0.29..8.31 rows=1 width=62) (actual time=0.007..0.007 rows=0.00 loops=1)
+              Index Cond: ((monitor_id = 1) AND (scheduled_at >= '2026-11-29 18:00:00+00'::timestamp with time zone) AND (scheduled_at < '2026-11-30 18:00:00+00'::timestamp with time zone))
+              Index Searches: 1
+              Buffers: shared hit=2
+        ->  Index Scan using check_results_20261125_pkey on check_results_20261125 check_results_25  (cost=0.29..8.31 rows=1 width=62) (actual time=0.007..0.007 rows=0.00 loops=1)
+              Index Cond: ((monitor_id = 1) AND (scheduled_at >= '2026-11-29 18:00:00+00'::timestamp with time zone) AND (scheduled_at < '2026-11-30 18:00:00+00'::timestamp with time zone))
+              Index Searches: 1
+              Buffers: shared hit=2
+        ->  Index Scan using check_results_20261126_pkey on check_results_20261126 check_results_26  (cost=0.29..8.31 rows=1 width=62) (actual time=0.007..0.007 rows=0.00 loops=1)
+              Index Cond: ((monitor_id = 1) AND (scheduled_at >= '2026-11-29 18:00:00+00'::timestamp with time zone) AND (scheduled_at < '2026-11-30 18:00:00+00'::timestamp with time zone))
+              Index Searches: 1
+              Buffers: shared hit=2
+        ->  Index Scan using check_results_20261127_pkey on check_results_20261127 check_results_27  (cost=0.29..8.31 rows=1 width=62) (actual time=0.007..0.007 rows=0.00 loops=1)
+              Index Cond: ((monitor_id = 1) AND (scheduled_at >= '2026-11-29 18:00:00+00'::timestamp with time zone) AND (scheduled_at < '2026-11-30 18:00:00+00'::timestamp with time zone))
+              Index Searches: 1
+              Buffers: shared hit=2
+        ->  Index Scan using check_results_20261128_pkey on check_results_20261128 check_results_28  (cost=0.29..8.31 rows=1 width=62) (actual time=0.009..0.009 rows=0.00 loops=1)
+              Index Cond: ((monitor_id = 1) AND (scheduled_at >= '2026-11-29 18:00:00+00'::timestamp with time zone) AND (scheduled_at < '2026-11-30 18:00:00+00'::timestamp with time zone))
+              Index Searches: 1
+              Buffers: shared hit=2
+        ->  Bitmap Heap Scan on check_results_20261129 check_results_29  (cost=21.32..476.14 rows=708 width=62) (actual time=0.032..0.114 rows=720.00 loops=1)
+              Recheck Cond: ((monitor_id = 1) AND (scheduled_at >= '2026-11-29 18:00:00+00'::timestamp with time zone) AND (scheduled_at < '2026-11-30 18:00:00+00'::timestamp with time zone))
+              Heap Blocks: exact=108
+              Buffers: shared hit=112
+              ->  Bitmap Index Scan on check_results_20261129_pkey  (cost=0.00..21.14 rows=708 width=0) (actual time=0.018..0.018 rows=720.00 loops=1)
+                    Index Cond: ((monitor_id = 1) AND (scheduled_at >= '2026-11-29 18:00:00+00'::timestamp with time zone) AND (scheduled_at < '2026-11-30 18:00:00+00'::timestamp with time zone))
+                    Index Searches: 1
+                    Buffers: shared hit=4
+        ->  Bitmap Heap Scan on check_results_20261130 check_results_30  (cost=63.94..528.90 rows=2169 width=62) (actual time=0.077..0.436 rows=2160.00 loops=1)
+              Recheck Cond: ((monitor_id = 1) AND (scheduled_at >= '2026-11-29 18:00:00+00'::timestamp with time zone) AND (scheduled_at < '2026-11-30 18:00:00+00'::timestamp with time zone))
+              Heap Blocks: exact=320
+              Buffers: shared hit=330
+              ->  Bitmap Index Scan on check_results_20261130_pkey  (cost=0.00..63.40 rows=2169 width=0) (actual time=0.052..0.052 rows=2160.00 loops=1)
+                    Index Cond: ((monitor_id = 1) AND (scheduled_at >= '2026-11-29 18:00:00+00'::timestamp with time zone) AND (scheduled_at < '2026-11-30 18:00:00+00'::timestamp with time zone))
+                    Index Searches: 1
+                    Buffers: shared hit=10
+        ->  Seq Scan on check_results_20261201 check_results_31  (cost=0.00..0.00 rows=1 width=83) (actual time=0.004..0.004 rows=0.00 loops=1)
+              Filter: ((scheduled_at >= '2026-11-29 18:00:00+00'::timestamp with time zone) AND (scheduled_at < '2026-11-30 18:00:00+00'::timestamp with time zone) AND (monitor_id = 1))
+        ->  Seq Scan on check_results_20261202 check_results_32  (cost=0.00..0.00 rows=1 width=83) (actual time=0.003..0.026 rows=0.00 loops=1)
+              Filter: ((scheduled_at >= '2026-11-29 18:00:00+00'::timestamp with time zone) AND (scheduled_at < '2026-11-30 18:00:00+00'::timestamp with time zone) AND (monitor_id = 1))
+Planning:
+  Buffers: shared hit=2
+Planning Time: 0.824 ms
+Execution Time: 1.993 ms
+
+== latest
+SELECT * FROM check_results WHERE monitor_id = 1 AND scheduled_at >= '2026-11-30T17:00:00.000Z'::timestamptz AND scheduled_at < '2026-11-30T18:00:00.000Z'::timestamptz ORDER BY scheduled_at DESC LIMIT 1
+
+Limit  (cost=0.29..3.84 rows=1 width=62) (actual time=0.023..0.023 rows=1.00 loops=1)
+  Buffers: shared hit=3
+  ->  Index Scan Backward using check_results_20261130_pkey on check_results_20261130 check_results  (cost=0.29..433.41 rows=122 width=62) (actual time=0.022..0.022 rows=1.00 loops=1)
+        Index Cond: ((monitor_id = 1) AND (scheduled_at >= '2026-11-30 17:00:00+00'::timestamp with time zone) AND (scheduled_at < '2026-11-30 18:00:00+00'::timestamp with time zone))
+        Index Searches: 1
+        Buffers: shared hit=3
+Planning Time: 0.085 ms
+Execution Time: 0.045 ms
+
+== uptime7d
+SELECT count(*) FILTER (WHERE ok) AS up, count(*) AS total FROM check_results WHERE monitor_id = 1 AND scheduled_at >= '2026-11-23T18:00:00.000Z'::timestamptz AND scheduled_at < '2026-11-30T18:00:00.000Z'::timestamptz
+
+Aggregate  (cost=4578.65..4578.66 rows=1 width=16) (actual time=6.628..6.633 rows=1.00 loops=1)
+  Buffers: shared hit=3075
+  ->  Append  (cost=21.48..4478.05 rows=20119 width=1) (actual time=0.041..5.742 rows=20160.00 loops=1)
+        Buffers: shared hit=3075
+        ->  Bitmap Heap Scan on check_results_20261123 check_results_1  (cost=21.48..475.64 rows=721 width=1) (actual time=0.040..0.160 rows=720.00 loops=1)
+              Recheck Cond: ((monitor_id = 1) AND (scheduled_at >= '2026-11-23 18:00:00+00'::timestamp with time zone) AND (scheduled_at < '2026-11-30 18:00:00+00'::timestamp with time zone))
+              Heap Blocks: exact=108
+              Buffers: shared hit=112
+              ->  Bitmap Index Scan on check_results_20261123_pkey  (cost=0.00..21.30 rows=721 width=0) (actual time=0.026..0.026 rows=720.00 loops=1)
+                    Index Cond: ((monitor_id = 1) AND (scheduled_at >= '2026-11-23 18:00:00+00'::timestamp with time zone) AND (scheduled_at < '2026-11-30 18:00:00+00'::timestamp with time zone))
+                    Index Searches: 1
+                    Buffers: shared hit=4
+        ->  Bitmap Heap Scan on check_results_20261124 check_results_2  (cost=85.02..562.44 rows=2881 width=1) (actual time=0.115..0.584 rows=2880.00 loops=1)
+              Recheck Cond: ((monitor_id = 1) AND (scheduled_at >= '2026-11-23 18:00:00+00'::timestamp with time zone) AND (scheduled_at < '2026-11-30 18:00:00+00'::timestamp with time zone))
+              Heap Blocks: exact=427
+              Buffers: shared hit=439
+              ->  Bitmap Index Scan on check_results_20261124_pkey  (cost=0.00..84.30 rows=2881 width=0) (actual time=0.081..0.082 rows=2880.00 loops=1)
+                    Index Cond: ((monitor_id = 1) AND (scheduled_at >= '2026-11-23 18:00:00+00'::timestamp with time zone) AND (scheduled_at < '2026-11-30 18:00:00+00'::timestamp with time zone))
+                    Index Searches: 1
+                    Buffers: shared hit=12
+        ->  Bitmap Heap Scan on check_results_20261125 check_results_3  (cost=84.98..562.35 rows=2878 width=1) (actual time=0.103..0.595 rows=2880.00 loops=1)
+              Recheck Cond: ((monitor_id = 1) AND (scheduled_at >= '2026-11-23 18:00:00+00'::timestamp with time zone) AND (scheduled_at < '2026-11-30 18:00:00+00'::timestamp with time zone))
+              Heap Blocks: exact=427
+              Buffers: shared hit=439
+              ->  Bitmap Index Scan on check_results_20261125_pkey  (cost=0.00..84.27 rows=2878 width=0) (actual time=0.073..0.073 rows=2880.00 loops=1)
+                    Index Cond: ((monitor_id = 1) AND (scheduled_at >= '2026-11-23 18:00:00+00'::timestamp with time zone) AND (scheduled_at < '2026-11-30 18:00:00+00'::timestamp with time zone))
+                    Index Searches: 1
+                    Buffers: shared hit=12
+        ->  Bitmap Heap Scan on check_results_20261126 check_results_4  (cost=85.09..562.59 rows=2886 width=1) (actual time=0.130..0.657 rows=2880.00 loops=1)
+              Recheck Cond: ((monitor_id = 1) AND (scheduled_at >= '2026-11-23 18:00:00+00'::timestamp with time zone) AND (scheduled_at < '2026-11-30 18:00:00+00'::timestamp with time zone))
+              Heap Blocks: exact=427
+              Buffers: shared hit=439
+              ->  Bitmap Index Scan on check_results_20261126_pkey  (cost=0.00..84.37 rows=2886 width=0) (actual time=0.100..0.100 rows=2880.00 loops=1)
+                    Index Cond: ((monitor_id = 1) AND (scheduled_at >= '2026-11-23 18:00:00+00'::timestamp with time zone) AND (scheduled_at < '2026-11-30 18:00:00+00'::timestamp with time zone))
+                    Index Searches: 1
+                    Buffers: shared hit=12
+        ->  Bitmap Heap Scan on check_results_20261127 check_results_5  (cost=84.95..562.26 rows=2875 width=1) (actual time=0.124..0.843 rows=2880.00 loops=1)
+              Recheck Cond: ((monitor_id = 1) AND (scheduled_at >= '2026-11-23 18:00:00+00'::timestamp with time zone) AND (scheduled_at < '2026-11-30 18:00:00+00'::timestamp with time zone))
+              Heap Blocks: exact=426
+              Buffers: shared hit=438
+              ->  Bitmap Index Scan on check_results_20261127_pkey  (cost=0.00..84.23 rows=2875 width=0) (actual time=0.087..0.087 rows=2880.00 loops=1)
+                    Index Cond: ((monitor_id = 1) AND (scheduled_at >= '2026-11-23 18:00:00+00'::timestamp with time zone) AND (scheduled_at < '2026-11-30 18:00:00+00'::timestamp with time zone))
+                    Index Searches: 1
+                    Buffers: shared hit=12
+        ->  Bitmap Heap Scan on check_results_20261128 check_results_6  (cost=84.70..561.68 rows=2856 width=1) (actual time=0.208..0.727 rows=2880.00 loops=1)
+              Recheck Cond: ((monitor_id = 1) AND (scheduled_at >= '2026-11-23 18:00:00+00'::timestamp with time zone) AND (scheduled_at < '2026-11-30 18:00:00+00'::timestamp with time zone))
+              Heap Blocks: exact=427
+              Buffers: shared hit=439
+              ->  Bitmap Index Scan on check_results_20261128_pkey  (cost=0.00..83.99 rows=2856 width=0) (actual time=0.163..0.164 rows=2880.00 loops=1)
+                    Index Cond: ((monitor_id = 1) AND (scheduled_at >= '2026-11-23 18:00:00+00'::timestamp with time zone) AND (scheduled_at < '2026-11-30 18:00:00+00'::timestamp with time zone))
+                    Index Searches: 1
+                    Buffers: shared hit=12
+        ->  Bitmap Heap Scan on check_results_20261129 check_results_7  (cost=84.67..561.59 rows=2853 width=1) (actual time=0.135..0.603 rows=2880.00 loops=1)
+              Recheck Cond: ((monitor_id = 1) AND (scheduled_at >= '2026-11-23 18:00:00+00'::timestamp with time zone) AND (scheduled_at < '2026-11-30 18:00:00+00'::timestamp with time zone))
+              Heap Blocks: exact=427
+              Buffers: shared hit=439
+              ->  Bitmap Index Scan on check_results_20261129_pkey  (cost=0.00..83.95 rows=2853 width=0) (actual time=0.096..0.096 rows=2880.00 loops=1)
+                    Index Cond: ((monitor_id = 1) AND (scheduled_at >= '2026-11-23 18:00:00+00'::timestamp with time zone) AND (scheduled_at < '2026-11-30 18:00:00+00'::timestamp with time zone))
+                    Index Searches: 1
+                    Buffers: shared hit=12
+        ->  Bitmap Heap Scan on check_results_20261130 check_results_8  (cost=63.94..528.90 rows=2169 width=1) (actual time=0.095..0.390 rows=2160.00 loops=1)
+              Recheck Cond: ((monitor_id = 1) AND (scheduled_at >= '2026-11-23 18:00:00+00'::timestamp with time zone) AND (scheduled_at < '2026-11-30 18:00:00+00'::timestamp with time zone))
+              Heap Blocks: exact=320
+              Buffers: shared hit=330
+              ->  Bitmap Index Scan on check_results_20261130_pkey  (cost=0.00..63.40 rows=2169 width=0) (actual time=0.067..0.067 rows=2160.00 loops=1)
+                    Index Cond: ((monitor_id = 1) AND (scheduled_at >= '2026-11-23 18:00:00+00'::timestamp with time zone) AND (scheduled_at < '2026-11-30 18:00:00+00'::timestamp with time zone))
+                    Index Searches: 1
+                    Buffers: shared hit=10
+Planning Time: 0.163 ms
+Execution Time: 6.832 ms
+

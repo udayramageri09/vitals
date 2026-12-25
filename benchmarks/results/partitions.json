@@ -1,0 +1,218 @@
+{
+  "notes": [
+    "Each round recreates the database. Query times are the median of the repeats in that round, on cached data after one untimed run.",
+    "Insert time is for INSERT ... SELECT inside Postgres, not for rows sent by the workers.",
+    "DELETE times do not include the VACUUM needed afterwards to make the space reusable. Dropping a partition needs no VACUUM."
+  ],
+  "addByHand": {
+    "power": "plugged in",
+    "storage": "Docker volume on WSL2; laptop has 16 GB RAM, WSL gets 7.5 GB"
+  },
+  "conditions": {
+    "date": "2026-12-25T16:48:20.470Z",
+    "cpu": "Intel(R) Core(TM) Ultra 5 125H",
+    "cpuThreads": 18,
+    "memoryGb": 7.475,
+    "os": "Linux 6.18.58.1-microsoft-standard-WSL2",
+    "node": "v26.15.1",
+    "postgres": {
+      "autovacuum": "on",
+      "effective_cache_size": "4GB",
+      "fsync": "on",
+      "jit": "on",
+      "max_wal_size": "1GB",
+      "random_page_cost": "4",
+      "server_version": "18.7",
+      "shared_buffers": "128MB",
+      "synchronous_commit": "on",
+      "work_mem": "4MB"
+    }
+  },
+  "size": {
+    "rounds": 3,
+    "repeats": 50,
+    "monitors": 12,
+    "days": 30,
+    "everySeconds": 30,
+    "totalRows": 1036800
+  },
+  "pruningOffTimesOn": 1.84,
+  "median": {
+    "insertMs": 23739.782,
+    "queries": {
+      "chart24h": {
+        "planningMs": 0.102,
+        "executionMs": 1.184,
+        "totalMs": 1.281,
+        "partitionsScanned": 2,
+        "buffersHit": 442,
+        "buffersRead": 0
+      },
+      "chart24hPruningOff": {
+        "planningMs": 0.704,
+        "executionMs": 1.662,
+        "totalMs": 2.357,
+        "partitionsScanned": 32,
+        "buffersHit": 498,
+        "buffersRead": 0
+      },
+      "latest": {
+        "planningMs": 0.069,
+        "executionMs": 0.036,
+        "totalMs": 0.103,
+        "partitionsScanned": 1,
+        "buffersHit": 3,
+        "buffersRead": 0
+      },
+      "uptime7d": {
+        "planningMs": 0.206,
+        "executionMs": 5.74,
+        "totalMs": 5.939,
+        "partitionsScanned": 8,
+        "buffersHit": 3075,
+        "buffersRead": 0
+      }
+    },
+    "deleteMonitorMs": 151.362,
+    "deleteDayMs": 13.456,
+    "deleteDayBytesBefore": 4661248,
+    "deleteDayBytesAfter": 4661248,
+    "dropDayMs": 11.236,
+    "dropDayBytesBefore": 4661248,
+    "dropDayBytesAfter": 0
+  },
+  "rounds": [
+    {
+      "insertMs": 25132.825099,
+      "queries": {
+        "chart24h": {
+          "planningMs": 0.097,
+          "executionMs": 1.184,
+          "totalMs": 1.281,
+          "partitionsScanned": 2,
+          "buffersHit": 442,
+          "buffersRead": 0
+        },
+        "chart24hPruningOff": {
+          "planningMs": 0.704,
+          "executionMs": 1.659,
+          "totalMs": 2.357,
+          "partitionsScanned": 32,
+          "buffersHit": 498,
+          "buffersRead": 0
+        },
+        "latest": {
+          "planningMs": 0.061,
+          "executionMs": 0.036,
+          "totalMs": 0.098,
+          "partitionsScanned": 1,
+          "buffersHit": 3,
+          "buffersRead": 0
+        },
+        "uptime7d": {
+          "planningMs": 0.203,
+          "executionMs": 5.74,
+          "totalMs": 5.939,
+          "partitionsScanned": 8,
+          "buffersHit": 3075,
+          "buffersRead": 0
+        }
+      },
+      "deleteMonitorMs": 143.3726260000003,
+      "deleteDayMs": 13.185951999999816,
+      "deleteDayBytesBefore": 4661248,
+      "deleteDayBytesAfter": 4661248,
+      "dropDayMs": 11.011210999997274,
+      "dropDayBytesBefore": 4661248,
+      "dropDayBytesAfter": 0
+    },
+    {
+      "insertMs": 23574.319454000004,
+      "queries": {
+        "chart24h": {
+          "planningMs": 0.102,
+          "executionMs": 1.175,
+          "totalMs": 1.28,
+          "partitionsScanned": 2,
+          "buffersHit": 442,
+          "buffersRead": 0
+        },
+        "chart24hPruningOff": {
+          "planningMs": 0.689,
+          "executionMs": 1.662,
+          "totalMs": 2.34,
+          "partitionsScanned": 32,
+          "buffersHit": 498,
+          "buffersRead": 0
+        },
+        "latest": {
+          "planningMs": 0.069,
+          "executionMs": 0.033,
+          "totalMs": 0.103,
+          "partitionsScanned": 1,
+          "buffersHit": 3,
+          "buffersRead": 0
+        },
+        "uptime7d": {
+          "planningMs": 0.206,
+          "executionMs": 5.655,
+          "totalMs": 5.855,
+          "partitionsScanned": 8,
+          "buffersHit": 3075,
+          "buffersRead": 0
+        }
+      },
+      "deleteMonitorMs": 205.61382699999376,
+      "dropDayMs": 11.28883300000598,
+      "dropDayBytesBefore": 4661248,
+      "dropDayBytesAfter": 0,
+      "deleteDayMs": 13.456347999999707,
+      "deleteDayBytesBefore": 4661248,
+      "deleteDayBytesAfter": 4661248
+    },
+    {
+      "insertMs": 23739.782317000005,
+      "queries": {
+        "chart24h": {
+          "planningMs": 0.105,
+          "executionMs": 1.325,
+          "totalMs": 1.426,
+          "partitionsScanned": 2,
+          "buffersHit": 442,
+          "buffersRead": 0
+        },
+        "chart24hPruningOff": {
+          "planningMs": 0.764,
+          "executionMs": 1.809,
+          "totalMs": 2.604,
+          "partitionsScanned": 32,
+          "buffersHit": 498,
+          "buffersRead": 0
+        },
+        "latest": {
+          "planningMs": 0.079,
+          "executionMs": 0.046,
+          "totalMs": 0.126,
+          "partitionsScanned": 1,
+          "buffersHit": 3,
+          "buffersRead": 0
+        },
+        "uptime7d": {
+          "planningMs": 0.263,
+          "executionMs": 7.176,
+          "totalMs": 7.432,
+          "partitionsScanned": 8,
+          "buffersHit": 3075,
+          "buffersRead": 0
+        }
+      },
+      "deleteMonitorMs": 151.36159600000246,
+      "deleteDayMs": 14.549490999997943,
+      "deleteDayBytesBefore": 4661248,
+      "deleteDayBytesAfter": 4661248,
+      "dropDayMs": 11.236419999986538,
+      "dropDayBytesBefore": 4661248,
+      "dropDayBytesAfter": 0
+    }
+  ]
+}

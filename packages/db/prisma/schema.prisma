@@ -1,0 +1,108 @@
+generator client {
+  provider            = "prisma-client"
+  output              = "../src/generated"
+  // Node runs the generated .ts files itself, so imports must end in .ts.
+  importFileExtension = "ts"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+// These rules exist only in the migration SQL, because Prisma can't express
+// them here. Keep this list up to date:
+//   monitors_interval_check              interval_seconds from 30 to 86400
+//   monitors_timeout_check               timeout_ms from 1000 to 30000, and
+//                                        shorter than the interval
+//   incidents_closed_after_opened_check  closed_at is not before opened_at
+//   incidents_one_open_key               partial unique index: one open
+//                                        incident per monitor
+//   check_results_failure_reason_check   failure_reason is null only when ok
+//   check_results PARTITION BY RANGE     one partition per UTC day; the
+//                                        partitions are not in migrations
+
+enum MonitorType {
+  http
+  tls
+  dns
+  tcp
+
+  @@map("monitor_type")
+}
+
+model User {
+  id        Int      @id @default(autoincrement())
+  // The identity to match on at sign-in: a GitHub login can be renamed.
+  githubId  BigInt   @unique @map("github_id")
+  login     String
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  monitors Monitor[]
+
+  @@map("users")
+}
+
+model Monitor {
+  id              Int         @id @default(autoincrement())
+  userId          Int         @map("user_id")
+  name            String
+  type            MonitorType
+  // A URL, a hostname or host:port, depending on the type.
+  target          String
+  intervalSeconds Int         @default(30) @map("interval_seconds")
+  // The limit for the whole check (DNS + TCP + TLS + HTTP), not per stage.
+  timeoutMs       Int         @default(10000) @map("timeout_ms")
+  // False means paused: no checks run, but the history is kept.
+  isActive        Boolean     @default(true) @map("is_active")
+  createdAt       DateTime    @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  user      User       @relation(fields: [userId], references: [id], onDelete: Cascade)
+  results   CheckResult[]
+  incidents Incident[]
+
+  @@index([userId])
+  @@map("monitors")
+}
+
+model Incident {
+  id        Int       @id @default(autoincrement())
+  monitorId Int       @map("monitor_id")
+  // No default on purpose: this is the time of the first failure, not the
+  // time the row is written.
+  openedAt  DateTime  @map("opened_at") @db.Timestamptz(3)
+  // Null while the incident is still open.
+  closedAt  DateTime? @map("closed_at") @db.Timestamptz(3)
+  // The first failure reason, kept because check results are deleted later.
+  cause     String
+
+  monitor Monitor @relation(fields: [monitorId], references: [id], onDelete: Cascade)
+
+  @@index([monitorId, openedAt])
+  @@map("incidents")
+}
+
+model CheckResult {
+  monitorId     Int       @map("monitor_id")
+  // When the check was due, including jitter. A retry must reuse it.
+  scheduledAt   DateTime  @map("scheduled_at") @db.Timestamptz(3)
+  // When it really began. The difference is the scheduler's drift.
+  startedAt     DateTime  @map("started_at") @db.Timestamptz(3)
+  ok            Boolean
+  failureReason String?   @map("failure_reason")
+  // Always set: a failed check also took time.
+  totalMs       Int       @map("total_ms")
+  // Null when the check never got to that stage, or has no such stage.
+  // For example, a failed DNS lookup has no TCP, TLS or HTTP values.
+  dnsMs         Int?      @map("dns_ms")
+  tcpMs         Int?      @map("tcp_ms")
+  tlsMs         Int?      @map("tls_ms")
+  ttfbMs        Int?      @map("ttfb_ms")
+  statusCode    Int?      @map("status_code") @db.SmallInt
+  certExpiresAt DateTime? @map("cert_expires_at") @db.Timestamptz(3)
+
+  monitor Monitor @relation(fields: [monitorId], references: [id], onDelete: Cascade)
+
+  // Also the unique rule: one result per monitor and scheduled time.
+  @@id([monitorId, scheduledAt])
+  @@map("check_results")
+}

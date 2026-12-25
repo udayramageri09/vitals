@@ -21,9 +21,14 @@
     "vitest": "^5.1.2"
   },
   "scripts": {
+    "postinstall": "npm run generate --workspace @vitals/db",
+    "db:migrate": "npm run migrate --workspace @vitals/db --",
+    "db:partitions": "npm run partitions --workspace @vitals/db",
+    "bench:partitions": "node --env-file=.env benchmarks/partitions.ts",
     "lint": "eslint . --max-warnings 0 && prettier --check .",
     "format": "prettier --write .",
-    "typecheck": "npm run typecheck --workspaces",
-    "test": "vitest run"
+    "typecheck": "tsc && npm run typecheck --workspaces",
+    "test": "vitest run",
+    "test:unit": "vitest run --project unit"
   }
 }
