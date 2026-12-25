@@ -1,23 +1,39 @@
+import { randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import type { Redis } from 'ioredis';
 
 const DUE = 'vitals:scheduler:due';
 const INTERVALS = 'vitals:scheduler:intervals';
 const PENDING = 'vitals:scheduler:pending';
+/** Changes with every sync. If it is missing, Redis has lost its data. */
+const VERSION = 'vitals:scheduler:version';
 
 /** A run later than this is skipped, not queued. */
 const GRACE_SECONDS = 5;
 /** The longest a new monitor, or one that missed a run, has to wait. */
 const CATCH_UP_SECONDS = 60;
 
-const takeDueScript = readFileSync(
-  new URL('./take-due.lua', import.meta.url),
-  'utf8',
-);
+const takeDueScript = readScript('take-due.lua');
+const applySyncScript = readScript('apply-sync.lua');
 
 export interface ScheduledMonitor {
   id: number;
   intervalSeconds: number;
+}
+
+/** The monitors in Redis at one moment. */
+export interface Snapshot {
+  /** Null if Redis is empty, so everything has to be rebuilt. */
+  version: string | null;
+  /** The interval of each monitor in seconds, by ID. */
+  intervals: Map<number, number>;
+}
+
+export interface MonitorChanges {
+  /** New monitors, and existing ones with a new interval. */
+  set: ScheduledMonitor[];
+  /** The IDs of monitors that are paused or deleted. */
+  remove: number[];
 }
 
 /** One check that must be queued. */
@@ -38,42 +54,71 @@ export class DueSet {
     this.#redis = redis;
   }
 
-  /**
-   * Adds monitors, or gives existing ones a new interval. Their first run is
-   * within a minute, or within the interval if that is shorter.
-   */
-  async setMonitors(monitors: ScheduledMonitor[], now: Date): Promise<void> {
-    if (monitors.length === 0) return;
-    const scores: number[] = [];
-    const intervals: number[] = [];
-    for (const { id, intervalSeconds } of monitors) {
-      const every = Math.min(intervalSeconds, CATCH_UP_SECONDS);
-      scores.push(nextRun(id, every, toSeconds(now)), id);
-      intervals.push(id, intervalSeconds);
-    }
-    // Both or neither: the script needs the interval of every due monitor.
+  async snapshot(): Promise<Snapshot> {
+    // Together, so the version always belongs to these monitors.
     const results = await this.#redis
       .multi()
-      .hset(INTERVALS, ...intervals)
-      .zadd(DUE, ...scores)
+      .get(VERSION)
+      .hgetall(INTERVALS)
       .exec();
     for (const [error] of results ?? []) if (error) throw error;
+    const [version, intervals] = (results ?? []).map(([, value]) => value) as [
+      string | null,
+      Record<string, string>,
+    ];
+    return {
+      version,
+      intervals: new Map(
+        Object.entries(intervals).map(([id, seconds]) => [
+          Number(id),
+          Number(seconds),
+        ]),
+      ),
+    };
+  }
+
+  /**
+   * Applies changes that were worked out from a snapshot. Monitors in `set`
+   * first run within a minute, or within their interval if that is shorter.
+   * Removing a monitor also removes its pending runs. Returns false, and
+   * changes nothing, if the monitors have changed since the snapshot.
+   */
+  async apply(
+    { set, remove }: MonitorChanges,
+    snapshot: Snapshot,
+    now: Date,
+  ): Promise<boolean> {
+    const applied = await this.#redis.eval(
+      applySyncScript,
+      4,
+      ...[DUE, INTERVALS, PENDING, VERSION],
+      ...[snapshot.version ?? '', randomUUID(), set.length],
+      ...set.flatMap(({ id, intervalSeconds }) => {
+        const every = Math.min(intervalSeconds, CATCH_UP_SECONDS);
+        return [id, intervalSeconds, nextRun(id, every, toSeconds(now))];
+      }),
+      ...remove,
+    );
+    return applied === 1;
   }
 
   /**
    * Moves due runs to the pending set and sets each monitor's next run. If
    * taken + skipped equals the limit, more may be due: call it again.
+   * Returns null if Redis has lost its data, so a sync is needed first.
    */
   async takeDue(
     now: Date,
     limit = 1000,
-  ): Promise<{ taken: number; skipped: number }> {
-    const [taken, skipped] = (await this.#redis.eval(
+  ): Promise<{ taken: number; skipped: number } | null> {
+    const result = (await this.#redis.eval(
       takeDueScript,
-      3,
-      ...[DUE, INTERVALS, PENDING],
+      4,
+      ...[DUE, INTERVALS, PENDING, VERSION],
       ...[toSeconds(now), limit, GRACE_SECONDS, CATCH_UP_SECONDS],
-    )) as [number, number];
+    )) as [number, number] | null;
+    if (!result) return null;
+    const [taken, skipped] = result;
     return { taken, skipped };
   }
 
@@ -112,4 +157,8 @@ function nextRun(id: number, every: number, now: number): number {
 
 function toSeconds(time: Date): number {
   return Math.floor(time.getTime() / 1000);
+}
+
+function readScript(name: string): string {
+  return readFileSync(new URL(`./${name}`, import.meta.url), 'utf8');
 }

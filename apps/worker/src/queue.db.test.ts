@@ -1,6 +1,7 @@
 import { Worker } from 'bullmq';
 import { Redis } from 'ioredis';
 import { afterAll, beforeEach, expect, test, vi } from 'vitest';
+import { setMonitors } from '../test/monitors.ts';
 import { connectTestRedis, resetRedis } from '../test/redis.ts';
 import { DueSet, type Run } from './due-set.ts';
 import {
@@ -42,7 +43,7 @@ function addMonitors(count: number, firstId = 1) {
     id: firstId + i,
     intervalSeconds: 60,
   }));
-  return dueSet.setMonitors(monitors, at(0));
+  return setMonitors(dueSet, monitors, at(0));
 }
 
 async function waitingJobs() {
@@ -184,7 +185,7 @@ test('a large backlog is sent in batches, over several ticks', async () => {
     id: (i + 1) * 60 + 7,
     intervalSeconds: 60,
   }));
-  await dueSet.setMonitors(monitors, at(0));
+  await setMonitors(dueSet, monitors, at(0));
   await dueSet.takeDue(at(7), 3000);
   const addBulk = vi.spyOn(queue, 'addBulk');
 

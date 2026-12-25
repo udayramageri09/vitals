@@ -3,10 +3,13 @@
 -- same run. Every run taken is also written to the pending set, so a
 -- scheduler that crashes before it queues the job doesn't lose the run.
 --
--- KEYS: due set, intervals, pending set
+-- KEYS: due set, intervals, pending set, version
 -- ARGV: time now, most monitors to take, seconds a run may be late,
 --       longest wait for a new run after a missed one
--- All times are whole seconds. Returns {taken, skipped}.
+-- All times are whole seconds. Returns {taken, skipped},
+-- or nil if there is no version, because Redis has lost its data.
+
+if redis.call('EXISTS', KEYS[4]) == 0 then return nil end
 
 local now = tonumber(ARGV[1])
 local limit = tonumber(ARGV[2])

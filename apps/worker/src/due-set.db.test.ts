@@ -1,5 +1,6 @@
 import type { Redis } from 'ioredis';
 import { afterAll, beforeEach, expect, test } from 'vitest';
+import { setMonitors } from '../test/monitors.ts';
 import { connectTestRedis, resetRedis } from '../test/redis.ts';
 import { DueSet, runId, type Run } from './due-set.ts';
 
@@ -36,7 +37,7 @@ async function takeAt(seconds: number): Promise<Run[]> {
 }
 
 test('takes a monitor when it is due, not before', async () => {
-  await dueSet.setMonitors([{ id: 7, intervalSeconds: 60 }], at(0));
+  await setMonitors(dueSet, [{ id: 7, intervalSeconds: 60 }], at(0));
 
   expect(await dueSet.takeDue(at(6.999))).toEqual({ taken: 0, skipped: 0 });
   expect(await dueSet.takeDue(at(7))).toEqual({ taken: 1, skipped: 0 });
@@ -44,7 +45,7 @@ test('takes a monitor when it is due, not before', async () => {
 });
 
 test('sets the next run in the same step', async () => {
-  await dueSet.setMonitors([{ id: 7, intervalSeconds: 60 }], at(0));
+  await setMonitors(dueSet, [{ id: 7, intervalSeconds: 60 }], at(0));
 
   expect(await takeAt(7)).toEqual([run(7, 7)]);
   expect(await takeAt(66)).toEqual([]);
@@ -52,14 +53,14 @@ test('sets the next run in the same step', async () => {
 });
 
 test('a late tick changes neither this run nor the next one', async () => {
-  await dueSet.setMonitors([{ id: 7, intervalSeconds: 60 }], at(0));
+  await setMonitors(dueSet, [{ id: 7, intervalSeconds: 60 }], at(0));
 
   expect(await takeAt(10.4)).toEqual([run(7, 7)]);
   expect(await takeAt(67)).toEqual([run(7, 67)]);
 });
 
 test('spreads monitors evenly over the interval', async () => {
-  await dueSet.setMonitors(monitors(600, 60), at(0));
+  await setMonitors(dueSet, monitors(600, 60), at(0));
 
   const perSecond: number[] = [];
   for (let second = 1; second <= 60; second++) {
@@ -71,7 +72,7 @@ test('spreads monitors evenly over the interval', async () => {
 
 test('a monitor with a long interval first runs within a minute', async () => {
   const day = 86_400;
-  await dueSet.setMonitors([{ id: 90, intervalSeconds: day }], at(0));
+  await setMonitors(dueSet, [{ id: 90, intervalSeconds: day }], at(0));
 
   expect(await takeAt(30)).toEqual([run(90, 30)]);
   // Then at 90 seconds after midnight UTC, because of its ID.
@@ -83,7 +84,7 @@ test('a monitor with a long interval first runs within a minute', async () => {
 test('two schedulers never take the same run', async () => {
   const other = connectTestRedis();
   try {
-    await dueSet.setMonitors(monitors(600, 60), at(0));
+    await setMonitors(dueSet, monitors(600, 60), at(0));
     // Only the last 5 seconds are recent enough, so 6 seconds of runs.
     const results = await Promise.all(
       Array.from({ length: 12 }, (_, i) =>
@@ -92,7 +93,7 @@ test('two schedulers never take the same run', async () => {
     );
 
     const sum = (key: 'taken' | 'skipped') =>
-      results.reduce((total, result) => total + result[key], 0);
+      results.reduce((total, result) => total + result![key], 0);
     expect({ taken: sum('taken'), skipped: sum('skipped') }).toEqual({
       taken: 60,
       skipped: 540,
@@ -105,7 +106,7 @@ test('two schedulers never take the same run', async () => {
 });
 
 test('takes at most the limit, oldest first', async () => {
-  await dueSet.setMonitors(monitors(5, 60), at(0));
+  await setMonitors(dueSet, monitors(5, 60), at(0));
 
   expect(await dueSet.takeDue(at(5), 2)).toEqual({ taken: 2, skipped: 0 });
   expect(await dueSet.pending()).toEqual([run(1, 1), run(2, 2)]);
@@ -113,7 +114,7 @@ test('takes at most the limit, oldest first', async () => {
 });
 
 test('after downtime, skips old runs and spreads out the new ones', async () => {
-  await dueSet.setMonitors(monitors(600, 60), at(0));
+  await setMonitors(dueSet, monitors(600, 60), at(0));
 
   // Nothing ran for 10 minutes.
   const back = 600.5;
@@ -131,13 +132,13 @@ test.each([
   ['5 s late is still queued', 12.999, { taken: 1, skipped: 0 }],
   ['6 s late is skipped', 13, { taken: 0, skipped: 1 }],
 ])('a run %s', async (_case, seconds, expected) => {
-  await dueSet.setMonitors([{ id: 7, intervalSeconds: 60 }], at(0));
+  await setMonitors(dueSet, [{ id: 7, intervalSeconds: 60 }], at(0));
 
   expect(await dueSet.takeDue(at(seconds))).toEqual(expected);
 });
 
 test('a daily monitor that missed its run gets one within a minute', async () => {
-  await dueSet.setMonitors([{ id: 90, intervalSeconds: 86_400 }], at(0));
+  await setMonitors(dueSet, [{ id: 90, intervalSeconds: 86_400 }], at(0));
 
   expect(await takeAt(40)).toEqual([]);
   expect(await takeAt(90)).toEqual([run(90, 90)]);
@@ -145,7 +146,8 @@ test('a daily monitor that missed its run gets one within a minute', async () =>
 
 test('a scheduler that crashes after taking a run does not lose it', async () => {
   const crashing: Redis = connectTestRedis();
-  await new DueSet(crashing).setMonitors(
+  await setMonitors(
+    new DueSet(crashing),
     [{ id: 7, intervalSeconds: 60 }],
     at(0),
   );
@@ -165,7 +167,7 @@ test('a scheduler that crashes after taking a run does not lose it', async () =>
 });
 
 test('clearing one run leaves the others pending', async () => {
-  await dueSet.setMonitors(monitors(2, 60), at(0));
+  await setMonitors(dueSet, monitors(2, 60), at(0));
   await dueSet.takeDue(at(2));
 
   await dueSet.clearPending([run(1, 1)]);
@@ -174,15 +176,14 @@ test('clearing one run leaves the others pending', async () => {
 });
 
 test('a new interval replaces the old one', async () => {
-  await dueSet.setMonitors([{ id: 7, intervalSeconds: 60 }], at(0));
-  await dueSet.setMonitors([{ id: 7, intervalSeconds: 30 }], at(0));
+  await setMonitors(dueSet, [{ id: 7, intervalSeconds: 60 }], at(0));
+  await setMonitors(dueSet, [{ id: 7, intervalSeconds: 30 }], at(0));
 
   expect(await takeAt(7)).toEqual([run(7, 7)]);
   expect(await takeAt(37)).toEqual([run(7, 37)]);
 });
 
-test('accepts an empty list of monitors and of runs', async () => {
-  await dueSet.setMonitors([], at(0));
+test('accepts an empty list of runs', async () => {
   await dueSet.clearPending([]);
 
   expect(await redis.dbsize()).toBe(0);
