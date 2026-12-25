@@ -12,7 +12,7 @@ import { createSecureContext, createServer } from 'node:tls';
 const read = (name: string) =>
   readFileSync(new URL(`certs/${name}.pem`, import.meta.url), 'utf8');
 
-const key = read('key');
+export const key = read('key');
 export const certs = {
   valid: read('valid'),
   // From 2020-01-01 to 2021-01-01.
