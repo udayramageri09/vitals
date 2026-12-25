@@ -1,3 +1,4 @@
+import { Socket } from 'node:net';
 import { createDb, type Db } from './client.ts';
 
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -18,6 +19,8 @@ export interface PartitionJobOptions {
   lockTimeoutMs?: number;
   /** The longest to wait for another copy of the job to finish. */
   jobTimeoutMs?: number;
+  /** The longest the whole job may take, even if Postgres stops replying. */
+  timeLimitMs?: number;
   log?: Pick<Console, 'info' | 'error'>;
 }
 
@@ -42,6 +45,7 @@ interface Partition {
  * Creates the check_results partitions that are needed soon and drops the
  * ones that are too old. Safe to run at any time, any number of times. A
  * partition that can't be handled is logged, and the next run tries again.
+ * Throws if Postgres is down, or if the job takes longer than its time limit.
  */
 export async function maintainPartitions(
   connectionString: string,
@@ -49,6 +53,7 @@ export async function maintainPartitions(
 ): Promise<PartitionJobResult> {
   const { now = new Date(), lockTimeoutMs = 1000 } = options;
   const { jobTimeoutMs = 30_000, log = console } = options;
+  const { timeLimitMs = 120_000 } = options;
   const today = startOfUtcDay(now);
   const cutoff = addDays(today, -DAYS_KEPT);
   const created: string[] = [];
@@ -66,35 +71,75 @@ export async function maintainPartitions(
       await step();
       return true;
     } catch (error) {
+      if (expired) throw error; // The whole job is over, not just this step.
       fail(`could not ${what}: ${reason(error)}`);
       return false;
     }
   };
 
   // The job lock and lock_timeout belong to one connection, so use only one.
-  const db = createDb(connectionString, { maxConnections: 1 });
-  try {
-    await setLockTimeout(db, jobTimeoutMs);
-    const locked = await attempt(
-      'get the job lock',
-      // Held until this connection closes.
-      () => db.$executeRaw`SELECT pg_advisory_lock(${JOB_LOCK})`,
-    );
-    await setLockTimeout(db, lockTimeoutMs);
+  const sockets: Socket[] = [];
+  let expired = false;
+  const db = createDb(connectionString, {
+    maxConnections: 1,
+    createSocket() {
+      // A new connection would not hold the job lock.
+      if (expired) throw new Error('The partition job has ended.');
+      const socket = new Socket();
+      sockets.push(socket);
+      return socket;
+    },
+  });
 
-    if (locked) {
-      await createMissing();
-      await detachOld();
-      await dropDetached();
-    }
-    await checkDaysAhead();
+  // The limit is kept here, because Postgres can't report a timeout when it
+  // no longer replies. Closing the socket ends the query that is waiting, and
+  // Postgres then ends the session, which releases the job lock.
+  let timer: NodeJS.Timeout | undefined;
+  const timeLimit = new Promise<never>((_resolve, reject) => {
+    timer = setTimeout(() => {
+      expired = true;
+      for (const socket of sockets) socket.destroy();
+      reject(
+        new Error(
+          `not finished after ${timeLimitMs / 1000} s, so its connection was closed`,
+        ),
+      );
+    }, timeLimitMs);
+  });
+  const work = runJob();
+  // After the time limit nobody waits for it, and it fails as intended.
+  work.catch(() => {});
+  try {
+    await Promise.race([work, timeLimit]);
   } finally {
-    await db.$disconnect();
+    clearTimeout(timer);
   }
 
   if (created.length > 0) log.info(`Partitions created: ${created.join(', ')}`);
   if (dropped.length > 0) log.info(`Partitions dropped: ${dropped.join(', ')}`);
   return { created, dropped, todayReady, ok };
+
+  async function runJob() {
+    try {
+      await setServerTimeouts(db, timeLimitMs);
+      await setLockTimeout(db, jobTimeoutMs);
+      const locked = await attempt(
+        'get the job lock',
+        // Held until this connection closes.
+        () => db.$executeRaw`SELECT pg_advisory_lock(${JOB_LOCK})`,
+      );
+      await setLockTimeout(db, lockTimeoutMs);
+
+      if (locked) {
+        await createMissing();
+        await detachOld();
+        await dropDetached();
+      }
+      await checkDaysAhead();
+    } finally {
+      await db.$disconnect();
+    }
+  }
 
   async function createMissing() {
     const existing = await listPartitions(db);
@@ -224,6 +269,17 @@ function rangeCheck(day: Date): string {
     ` AND (scheduled_at >= ${time(day)})` +
     ` AND (scheduled_at < ${time(addDays(day, 1))})))`
   );
+}
+
+/**
+ * If the network is cut, Postgres never hears that the socket was closed. It
+ * would keep the session, and with it the job lock, so give it limits too.
+ */
+async function setServerTimeouts(db: Db, ms: number): Promise<void> {
+  await db.$executeRaw`
+    SELECT set_config(name, ${String(ms)}, false)
+    FROM unnest(ARRAY['statement_timeout', 'idle_session_timeout',
+      'idle_in_transaction_session_timeout']) AS name`;
 }
 
 async function setLockTimeout(db: Db, ms: number): Promise<void> {

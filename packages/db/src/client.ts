@@ -1,3 +1,4 @@
+import type { Socket } from 'node:net';
 import { PrismaPg } from '@prisma/adapter-pg';
 import { PrismaClient } from './generated/client.ts';
 
@@ -6,7 +7,11 @@ export type Db = PrismaClient;
 /** Creates a client. It connects on the first query, not here. */
 export function createDb(
   connectionString: string,
-  options: { maxConnections?: number } = {},
+  options: {
+    maxConnections?: number;
+    /** Creates the socket of each connection, so the caller can close it. */
+    createSocket?: () => Socket;
+  } = {},
 ): Db {
   return new PrismaClient({
     adapter: new PrismaPg({
@@ -14,6 +19,7 @@ export function createDb(
       max: options.maxConnections,
       // Without this, a server that never answers would block for ever.
       connectionTimeoutMillis: 10_000,
+      stream: options.createSocket,
     }),
   });
 }
