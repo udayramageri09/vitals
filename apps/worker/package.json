@@ -6,9 +6,12 @@
   "dependencies": {
     "@vitals/alerts": "*",
     "@vitals/db": "*",
-    "@vitals/probe": "*"
+    "@vitals/probe": "*",
+    "bullmq": "6.9.2",
+    "ioredis": "6.2.0"
   },
   "scripts": {
+    "start": "node --env-file=../../.env src/index.ts",
     "typecheck": "tsc"
   }
 }

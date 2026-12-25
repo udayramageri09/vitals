@@ -4,6 +4,7 @@ import {
   maintainPartitions,
   type PartitionJobOptions,
 } from '../src/index.ts';
+import { startHangingProxy } from './hanging-proxy.ts';
 import { schemaDiff } from './prisma.ts';
 import { resetDatabase } from './reset.ts';
 import { testTarget } from './test-url.ts';
@@ -114,7 +115,12 @@ const errors = () => log.error.mock.calls.map(([message]) => message);
 test('an empty database gets today and the next 7 days', async () => {
   const result = await runJob();
 
-  expect(result).toEqual({ created: TODAY_AND_NEXT_7, dropped: [], ok: true });
+  expect(result).toEqual({
+    created: TODAY_AND_NEXT_7,
+    dropped: [],
+    todayReady: true,
+    ok: true,
+  });
   expect(await partitions()).toEqual(TODAY_AND_NEXT_7);
   expect(errors()).toEqual([]);
   await saveResults('2026-03-15T00:00:00Z', '2026-03-22T23:59:59.999Z');
@@ -124,7 +130,12 @@ test('an empty database gets today and the next 7 days', async () => {
 test('a second run has nothing to do', async () => {
   await runJob();
 
-  expect(await runJob()).toEqual({ created: [], dropped: [], ok: true });
+  expect(await runJob()).toEqual({
+    created: [],
+    dropped: [],
+    todayReady: true,
+    ok: true,
+  });
   expect(await partitions()).toEqual(TODAY_AND_NEXT_7);
 });
 
@@ -143,10 +154,58 @@ test('gives up if another copy never finishes', async () => {
   try {
     const result = await runJob({ jobTimeoutMs: 200 });
 
-    expect(result).toEqual({ created: [], dropped: [], ok: false });
+    expect(result).toEqual({
+      created: [],
+      dropped: [],
+      todayReady: false,
+      ok: false,
+    });
     expect(errors()[0]).toMatch(/could not get the job lock: .*lock timeout/);
   } finally {
     await release();
+  }
+});
+
+test.each([
+  ['Postgres notices that the connection was closed', true],
+  ['the network is cut, so Postgres never hears of it', false],
+])(
+  'a hung job ends and releases its lock when %s',
+  async (_case, tellServer) => {
+    // Everything works until the first partition is created. By then the job
+    // holds its lock. After that, no reply ever comes.
+    const proxy = await startHangingProxy(
+      target.url,
+      'CREATE TABLE',
+      tellServer,
+    );
+    try {
+      const start = Date.now();
+      await expect(
+        maintainPartitions(proxy.url, { now: NOW, log, timeLimitMs: 1000 }),
+      ).rejects.toThrow('not finished after 1 s');
+      expect(proxy.hanging()).toBe(true);
+      expect(Date.now() - start).toBeLessThan(2000);
+      // The caller logs the one error that is thrown.
+      expect(errors()).toEqual([]);
+
+      // The retry can only do this if the lock is free again.
+      const retry = await runJob({ jobTimeoutMs: 5000 });
+      expect(retry).toMatchObject({ created: TODAY_AND_NEXT_7, ok: true });
+    } finally {
+      await proxy.close();
+    }
+  },
+);
+
+test('a server that accepts but never replies does not hang the job', async () => {
+  const proxy = await startHangingProxy(target.url, '', true);
+  try {
+    await expect(
+      maintainPartitions(proxy.url, { now: NOW, log, timeLimitMs: 500 }),
+    ).rejects.toThrow('not finished after 0.5 s');
+  } finally {
+    await proxy.close();
   }
 });
 
@@ -222,7 +281,7 @@ test('if one day times out, the other days are still created', async () => {
   await released;
 
   expect(result.created).toEqual(TODAY_AND_NEXT_7.slice(1));
-  expect(result.ok).toBe(false);
+  expect(result).toMatchObject({ todayReady: false, ok: false });
   expect(errors()).toEqual([
     expect.stringMatching(/could not create check_results_20260315: .*timeout/),
     expect.stringMatching(/can't be saved without check_results_20260315$/),
@@ -236,7 +295,8 @@ test('logs an error when fewer than 3 future days exist', async () => {
   for (const day of [15, 16, 17]) await addPartition(`2026-03-${day}`);
   const release = await holdOpen('LOCK TABLE monitors IN ROW EXCLUSIVE MODE');
   try {
-    expect((await runJob()).ok).toBe(false);
+    // Today's exists, so results can still be saved.
+    expect(await runJob()).toMatchObject({ todayReady: true, ok: false });
   } finally {
     await release();
   }

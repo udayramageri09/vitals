@@ -14,6 +14,7 @@ import {
 } from '../packages/db/test/global-setup.ts';
 import { runPrisma } from '../packages/db/test/prisma.ts';
 import { checkBenchUrl } from './bench-url.ts';
+import { medianOfAll, readMachine, round } from './report.ts';
 
 const { values: flags } = parseArgs({
   options: { keep: { type: 'boolean' }, smoke: { type: 'boolean' } },
@@ -363,13 +364,7 @@ async function readConditions(db: Db) {
       'fsync', 'synchronous_commit', 'autovacuum')
     ORDER BY name`;
   return {
-    date: new Date().toISOString(),
-    cpu: os.cpus()[0]?.model.trim(),
-    cpuThreads: os.cpus().length,
-    // On WSL this is what Windows gives to Linux, not all of the RAM.
-    memoryGb: round(os.totalmem() / 1024 ** 3),
-    os: `${os.type()} ${os.release()}`,
-    node: process.version,
+    ...readMachine(),
     postgres: Object.fromEntries(
       settings.map(({ name, value }) => [name, value]),
     ),
@@ -380,32 +375,6 @@ async function timed(run: () => Promise<unknown>): Promise<number> {
   const start = performance.now();
   await run();
   return performance.now() - start;
-}
-
-function round(value: number): number {
-  return Math.round(value * 1000) / 1000;
-}
-
-function median(values: number[]): number {
-  const sorted = values.toSorted((a, b) => a - b);
-  const middle = Math.floor(sorted.length / 2);
-  return sorted.length % 2 === 1
-    ? sorted[middle]!
-    : (sorted[middle - 1]! + sorted[middle]!) / 2;
-}
-
-/** Turns a list of same-shaped results into one, with each number's median. */
-function medianOfAll<T extends object>(results: T[]): T {
-  const combined = Object.keys(results[0]!).map((key) => {
-    const values = results.map((result) => result[key as keyof T]);
-    return [
-      key,
-      typeof values[0] === 'number'
-        ? round(median(values as number[]))
-        : medianOfAll(values as object[]),
-    ];
-  });
-  return Object.fromEntries(combined) as T;
 }
 
 await main();

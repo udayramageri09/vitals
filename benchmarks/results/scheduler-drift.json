@@ -1,0 +1,96 @@
+{
+  "addByHand": {
+    "power": "plugged in",
+    "otherLoad": "not recorded"
+  },
+  "conditions": {
+    "date": "2026-12-25T19:28:01.496Z",
+    "cpu": "Intel(R) Core(TM) Ultra 5 125H",
+    "cpuThreads": 18,
+    "memoryGb": 7.475,
+    "os": "Linux 6.18.58.1-microsoft-standard-WSL2",
+    "node": "v26.15.1",
+    "redis": {
+      "version": "8.12.2",
+      "save": "3600 1 300 100 60 10000",
+      "appendonly": "no"
+    }
+  },
+  "size": {
+    "runs": 3,
+    "monitors": 10000,
+    "everySeconds": 60,
+    "warmUpMinutes": 1,
+    "minutes": 5
+  },
+  "notes": [
+    "scheduledToQueuedMs is from scheduled_at to when Redis stored the BullMQ job, by the clock of Redis. It is not the start of a check: no check runs here.",
+    "A dummy worker finishes every job at once.",
+    "Each expected run is in one group: queued, busy, late or missing. The number of late runs comes from the summaries of the worker."
+  ],
+  "target": "p99 under 1000 ms, with every expected run queued",
+  "targetMet": true,
+  "median": {
+    "scheduledToQueuedMs": {
+      "p50": 9,
+      "p99": 15,
+      "max": 261
+    }
+  },
+  "runs": [
+    {
+      "scheduledToQueuedMs": {
+        "p50": 9,
+        "p99": 14,
+        "max": 261
+      },
+      "runs": {
+        "expected": 50000,
+        "queued": 50000,
+        "busy": 0,
+        "late": 0,
+        "missing": 0
+      },
+      "duplicates": 0,
+      "from": "2026-12-25T19:10:36.000Z",
+      "to": "2026-12-25T19:15:36.000Z",
+      "workerErrors": []
+    },
+    {
+      "scheduledToQueuedMs": {
+        "p50": 9,
+        "p99": 15,
+        "max": 263
+      },
+      "runs": {
+        "expected": 50000,
+        "queued": 50000,
+        "busy": 0,
+        "late": 0,
+        "missing": 0
+      },
+      "duplicates": 0,
+      "from": "2026-12-25T19:16:46.000Z",
+      "to": "2026-12-25T19:21:46.000Z",
+      "workerErrors": []
+    },
+    {
+      "scheduledToQueuedMs": {
+        "p50": 9,
+        "p99": 17,
+        "max": 259
+      },
+      "runs": {
+        "expected": 50000,
+        "queued": 50000,
+        "busy": 0,
+        "late": 0,
+        "missing": 0
+      },
+      "duplicates": 0,
+      "from": "2026-12-25T19:22:55.000Z",
+      "to": "2026-12-25T19:27:55.000Z",
+      "workerErrors": []
+    }
+  ]
+}
