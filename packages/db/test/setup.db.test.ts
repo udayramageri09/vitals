@@ -38,6 +38,34 @@ test('recreates a database that still has an open connection', async () => {
   }
 });
 
+test('reset does nothing when there are no tables', async () => {
+  const url = new URL(target.url);
+  url.pathname = '/vitals_empty_test';
+  const other = checkTestUrl(url.href);
+  await recreateDatabase(other);
+  const empty = createDb(other.url);
+  try {
+    // A TRUNCATE with no table names would be a syntax error.
+    await expect(resetDatabase(empty)).resolves.toBeUndefined();
+  } finally {
+    await empty.$disconnect();
+    await db.$executeRaw`DROP DATABASE vitals_empty_test WITH (FORCE)`;
+  }
+});
+
+test('reset handles a table name that needs quotes', async () => {
+  await db.$executeRaw`CREATE TABLE "Mixed Case" (id int)`;
+  try {
+    await db.$executeRaw`INSERT INTO "Mixed Case" VALUES (1)`;
+
+    await resetDatabase(db);
+
+    expect(await db.$queryRaw`SELECT * FROM "Mixed Case"`).toEqual([]);
+  } finally {
+    await db.$executeRaw`DROP TABLE "Mixed Case"`;
+  }
+});
+
 test('reset empties tables but keeps the migration history', async () => {
   // Real migrations arrive later in this module, so the table may not exist.
   await db.$executeRaw`
