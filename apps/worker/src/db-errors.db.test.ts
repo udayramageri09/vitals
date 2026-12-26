@@ -1,3 +1,5 @@
+import { once } from 'node:events';
+import { createServer, type AddressInfo } from 'node:net';
 import { createDb, type Db } from '@vitals/db';
 import { afterAll, beforeAll, expect, test } from 'vitest';
 import { startHangingProxy } from '../../../packages/db/test/hanging-proxy.ts';
@@ -64,6 +66,51 @@ test('Postgres ends the connection, as when it shuts down: try again', async () 
     SELECT pg_terminate_backend(pg_backend_pid())`.catch((e: unknown) => e);
   expect(isConnectionError(await error)).toBe(true);
   await client.$disconnect();
+});
+
+/** A Postgres that refuses every connection with this code. */
+async function startRefusingPostgres(code: string) {
+  const fields = `SFATAL\0VFATAL\0C${code}\0Mrefused by the test\0\0`;
+  const reply = Buffer.alloc(5 + fields.length);
+  reply.write('E');
+  reply.writeInt32BE(4 + fields.length, 1);
+  reply.write(fields, 5);
+  const server = createServer((socket) => {
+    socket.on('error', () => {});
+    socket.once('data', () => socket.end(reply));
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  const { port } = server.address() as AddressInfo;
+  return {
+    url: `postgresql://user:password@127.0.0.1:${port}/any`,
+    close: () => server.close(),
+  };
+}
+
+test.each([
+  ['shutting down', '57P01'],
+  ['crashed', '57P02'],
+  ['starting up', '57P03'],
+  ['too many connections', '53300'],
+])('Postgres refuses, %s (%s): try again', async (_case, code) => {
+  const postgres = await startRefusingPostgres(code);
+  const client = createDb(postgres.url);
+  const error = await insertError(client);
+  expect(JSON.stringify(error)).toContain(code);
+  expect(isConnectionError(error)).toBe(true);
+  await client.$disconnect();
+  postgres.close();
+});
+
+// Made by hand: with the driver we use, a full pool gives the second one.
+test.each([
+  Object.assign(new Error('Timed out fetching a connection'), {
+    code: 'P2024',
+  }),
+  new Error('timeout exceeded when trying to connect'),
+])('no free connection in time ($message): try again', (error) => {
+  expect(isConnectionError(error)).toBe(true);
 });
 
 test.each([

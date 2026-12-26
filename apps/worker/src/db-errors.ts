@@ -1,5 +1,8 @@
-/** Prisma: can't reach the server, timed out, or the connection was closed. */
-const PRISMA_CODES = new Set(['P1001', 'P1002', 'P1008', 'P1017']);
+/**
+ * Prisma: can't reach the server, timed out, the connection was closed, or no
+ * connection became free in time.
+ */
+const PRISMA_CODES = new Set(['P1001', 'P1002', 'P1008', 'P1017', 'P2024']);
 
 /**
  * Postgres: connection lost (class 08), too many connections, and shutting
