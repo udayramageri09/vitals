@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'vitest';
-import { parseTarget } from './target.ts';
+import { parseTarget, targetHost } from './target.ts';
 
 // Each type's way of writing the same host.
 const forms = [
@@ -100,4 +100,23 @@ test.each([
 ])('tls and tcp reject %j', (target) => {
   expect(parseTarget('tls', target)).toBeNull();
   expect(parseTarget('tcp', target)).toBeNull();
+});
+
+test.each([
+  ['http', 'https://Example.com:8443/path?x=1'],
+  ['http', 'http://example.com./'],
+  ['tls', 'EXAMPLE.com'],
+  ['dns', 'example.com'],
+  ['tcp', 'example.com:22'],
+] as const)('the host of a %s target %s is example.com', (type, target) => {
+  expect(targetHost(type, target)).toBe('example.com');
+});
+
+test('different ways to write an IP are one host', () => {
+  expect(targetHost('http', 'http://127.1/')).toBe('127.0.0.1');
+  expect(targetHost('tcp', '2130706433:80')).toBe('127.0.0.1');
+});
+
+test('an invalid target has no host', () => {
+  expect(targetHost('http', 'not a url')).toBeNull();
 });
