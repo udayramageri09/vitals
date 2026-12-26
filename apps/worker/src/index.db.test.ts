@@ -359,3 +359,109 @@ test('a killed and a frozen worker lose no check', async () => {
   ]);
   expect(stopped.map(({ code }) => code)).toEqual([0, 0]);
 }, 120_000);
+
+/** Resolves once this many sessions wait for a lock that another one holds. */
+const waitForBlocked = (count: number) =>
+  vi.waitFor(
+    async () =>
+      expect(
+        await db.$queryRaw`
+          SELECT count(*)::int AS blocked FROM pg_stat_activity
+          WHERE datname = current_database()
+            AND cardinality(pg_blocking_pids(pid)) > 0`,
+      ).toEqual([{ blocked: count }]),
+    { timeout: 20_000, interval: 20 },
+  );
+
+// Also with the real lock times.
+test('killed after saving but before updating the state: another worker opens the incident', async () => {
+  // One monitor that is due in 5 s, and then not again for a day.
+  await db.monitor.deleteMany();
+  const site = await startHttpServer((_request, response) => {
+    response.writeHead(500).end();
+  });
+  ownSites.push(site);
+  const DAY_SECONDS = 86_400;
+  const dueAt = Math.floor(Date.now() / 1000) + 5;
+  const user = await db.user.findFirstOrThrow();
+  const { id: monitorId } = await db.monitor.create({
+    data: {
+      id: (dueAt % DAY_SECONDS) + DAY_SECONDS,
+      userId: user.id,
+      name: 'Example',
+      type: 'http',
+      target: `http://127.0.0.1:${site.port}/`,
+      intervalSeconds: DAY_SECONDS,
+    },
+  });
+  // It has failed once, so the next failure opens an incident.
+  const firstFailure = new Date(Date.now() - 10_000);
+  const before = await db.monitorState.create({
+    data: {
+      monitorId,
+      status: 'suspect',
+      since: firstFailure,
+      reason: 'http_timeout',
+      lastScheduledAt: firstFailure,
+    },
+  });
+  const env = {
+    DATABASE_URL: postgresUrl,
+    REDIS_URL: redisUrl,
+    LOG_CHECKS: '1',
+  };
+
+  // While this lock is held, a result can be saved, but the state can't be
+  // updated. So the worker stops exactly between the two.
+  const locked = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const holder = db.$transaction(
+    async (tx) => {
+      await tx.$queryRaw`
+        SELECT id FROM monitors WHERE id = ${monitorId} FOR NO KEY UPDATE`;
+      locked.resolve();
+      await release.promise;
+    },
+    { timeout: 60_000 },
+  );
+  await locked.promise;
+  const killed = startWorker(env);
+  try {
+    await waitForBlocked(1);
+    await killed.stop('SIGKILL');
+  } finally {
+    release.resolve();
+    await holder;
+  }
+  await waitForBlocked(0);
+
+  // The result is saved. The state and the incident are not.
+  const saved = await db.checkResult.findMany();
+  expect(saved).toMatchObject([{ monitorId, ok: false, statusCode: 500 }]);
+  expect(killed.probed()).toEqual([runId(saved[0]!)]);
+  expect(await db.monitorState.findMany()).toEqual([before]);
+  expect(await db.incident.count()).toBe(0);
+
+  const other = startWorker(env);
+  await vi.waitFor(async () => expect(await db.incident.count()).toBe(1), {
+    timeout: 60_000,
+    interval: 100,
+  });
+
+  expect(await db.incident.findMany()).toMatchObject([
+    {
+      monitorId,
+      openedAt: firstFailure,
+      cause: 'http_timeout',
+      closedAt: null,
+    },
+  ]);
+  expect(await db.monitorState.findMany()).toMatchObject([
+    { status: 'down', lastScheduledAt: saved[0]!.scheduledAt },
+  ]);
+  // It used the saved result: no second probe, and the row is the same.
+  expect(other.probed()).toEqual([]);
+  expect(site.paths).toHaveLength(1);
+  expect(await db.checkResult.findMany()).toEqual(saved);
+  expect(await other.stop('SIGTERM')).toMatchObject({ code: 0 });
+}, 90_000);

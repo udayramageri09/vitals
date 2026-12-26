@@ -3,6 +3,7 @@ import type { Db } from '@vitals/db';
 import { probe } from '@vitals/probe';
 import { DelayedError, isNotConnectionError, Worker, type Job } from 'bullmq';
 import type { Redis } from 'ioredis';
+import { applyResults } from './apply-results.ts';
 import { runCheck, type CheckParts, type Outcome } from './check.ts';
 import type { Run } from './due-set.ts';
 import { HostLimit } from './host-limit.ts';
@@ -23,13 +24,18 @@ const MAX_STALLED = 3;
 /** Why a check is stopped when the worker shuts down. */
 const GIVE_BACK = new Error('The worker is stopping.');
 
+export const JOB_MS = 120_000;
+
 const DEFAULT_TIMES = {
   /** If a worker dies, its jobs are free for others after this long. */
   lockMs: 15_000,
   /** How often to look for the jobs of dead workers. */
   stalledMs: 10_000,
-  /** The longest one job may take. The scheduler gives up on it at 5 min. */
-  jobMs: 90_000,
+  /**
+   * The longest one job may take. It must be more than LONGEST_CHECK_MS, and
+   * the scheduler gives up on a job at 5 min.
+   */
+  jobMs: JOB_MS,
   /** How long running checks may still take once the worker stops. */
   graceMs: 5000,
 };
@@ -64,6 +70,7 @@ export function createCheckParts(
     probe,
     save: (run, result) => saveResult(db, run, result),
     publish: (row) => publishResult(redis, row),
+    apply: (run) => applyResults(db, run),
     hosts: new HostLimit(redis),
     onProbe,
     log,

@@ -1,7 +1,8 @@
 import type { CheckResult } from '@vitals/db';
 import type { ProbeResult } from '@vitals/probe';
 import { afterEach, beforeEach, expect, test, vi } from 'vitest';
-import { runCheck, type CheckParts } from './check.ts';
+import { JOB_MS } from './check-worker.ts';
+import { LONGEST_CHECK_MS, runCheck, type CheckParts } from './check.ts';
 import type { CheckState } from './results.ts';
 
 const now = new Date('2026-12-25T10:00:00Z');
@@ -55,6 +56,7 @@ function parts(changes: Partial<CheckParts> = {}) {
     probe: () => Promise.resolve(down),
     save: () => Promise.resolve(row),
     publish: () => Promise.resolve(),
+    apply: () => Promise.resolve(),
     hosts: {
       take: () => Promise.resolve('slot'),
       release: () => Promise.resolve(),
@@ -76,6 +78,7 @@ function parts(changes: Partial<CheckParts> = {}) {
     probe: note('probe', all.probe),
     save: note('save', all.save),
     publish: note('publish', all.publish),
+    apply: note('apply', all.apply),
     hosts: {
       take: note('take', all.hosts.take),
       release: note('release', all.hosts.release),
@@ -101,7 +104,9 @@ test('a site that is down is saved and published', async () => {
     'release',
     'save',
     'publish',
+    'apply',
   ]);
+  expect(p.apply).toHaveBeenCalledWith(run);
   expect(p.probe).toHaveBeenCalledWith({
     type: 'http',
     target: 'http://Example.com/',
@@ -174,7 +179,7 @@ test('a run that is already saved is published without a probe', async () => {
 
   // However old it is.
   expect(await check(p, minutesAgo(600))).toBe('already_saved');
-  expect(calls).toEqual(['read', 'publish']);
+  expect(calls).toEqual(['read', 'publish', 'apply']);
   expect(p.publish).toHaveBeenCalledWith(row);
 });
 
@@ -193,6 +198,41 @@ test('a monitor deleted during the check publishes nothing', async () => {
 
   expect(await check(p)).toBe('deleted');
   expect(p.publish).not.toHaveBeenCalled();
+  expect(p.apply).not.toHaveBeenCalled();
+});
+
+test.each([
+  ['a new result', 'ready', 'refuses', () => Promise.reject(noReply())],
+  ['a new result', 'ready', 'hangs', never],
+  ['a saved result', 'saved', 'refuses', () => Promise.reject(noReply())],
+] as const)(
+  'if applying %s (%s) fails because Postgres %s, the job is done again',
+  async (_name, state, _how, apply) => {
+    const p = parts({
+      read: () => Promise.resolve(state === 'saved' ? { state, row } : ready()),
+      apply,
+    });
+
+    const outcome = check(p);
+    await vi.advanceTimersByTimeAsync(10_000);
+
+    expect(await outcome).toBe('database_down');
+    expect(p.publish).toHaveBeenCalledTimes(1);
+    expect(p.apply).toHaveBeenCalledTimes(1);
+  },
+);
+
+test('a bug while applying fails the check, but the result is published', async () => {
+  const p = parts({ apply: () => Promise.reject(new TypeError('a bug')) });
+
+  await expect(check(p)).rejects.toThrow('a bug');
+  expect(p.publish).toHaveBeenCalledTimes(1);
+});
+
+test('a job has time for all parts of the slowest check', () => {
+  // 15 read + 5 slot + 35 probe + 30 save + 5 publish + 10 apply
+  expect(LONGEST_CHECK_MS).toBe(100_000);
+  expect(JOB_MS).toBeGreaterThan(LONGEST_CHECK_MS);
 });
 
 test.each([

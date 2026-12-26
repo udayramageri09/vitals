@@ -103,6 +103,41 @@ test.each([
   postgres.close();
 });
 
+test('a transaction that waits too long for a lock: try again', async () => {
+  const locked = Promise.withResolvers<void>();
+  const done = Promise.withResolvers<void>();
+  const holder = db.$transaction(async (tx) => {
+    await tx.$executeRaw`SELECT pg_advisory_xact_lock(1)`;
+    locked.resolve();
+    await done.promise;
+  });
+  await locked.promise;
+  const waiting = db
+    .$transaction(
+      async (tx) => {
+        await tx.$executeRaw`SELECT pg_advisory_xact_lock(1)`;
+        await tx.user.count();
+      },
+      { timeout: 100 },
+    )
+    .catch((error: unknown) => error);
+  setTimeout(done.resolve, 300);
+
+  expect(await waiting).toMatchObject({ code: 'P2028' });
+  expect(isConnectionError(await waiting)).toBe(true);
+  await holder;
+});
+
+test('ended because of a deadlock: try again', async () => {
+  // Raised by hand, because a real one takes a second to be noticed.
+  const error: unknown = await db.$executeRaw`
+    DO $$ BEGIN RAISE EXCEPTION 'deadlock' USING ERRCODE = '40P01'; END $$`.catch(
+    (e: unknown) => e,
+  );
+  expect(JSON.stringify(error)).toMatch(/40P01|P2034/);
+  expect(isConnectionError(error)).toBe(true);
+});
+
 // Made by hand: with the driver we use, a full pool gives the second one.
 test.each([
   Object.assign(new Error('Timed out fetching a connection'), {

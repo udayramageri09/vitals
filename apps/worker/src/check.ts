@@ -8,10 +8,23 @@ import type { CheckState, CheckTarget } from './results.ts';
 import { retryFor, TimeLimitError, withTimeout } from './time-limit.ts';
 
 const READ_MS = 15_000;
+/** The limit of one Redis command, set in index.ts. */
+const SLOT_MS = 5000;
+/** The highest timeout_ms that the database allows. */
+const MAX_TIMEOUT_MS = 30_000;
 /** Added to the monitor's own limit, in case the probe doesn't keep to it. */
 const PROBE_EXTRA_MS = 5000;
 const SAVE_MS = 30_000;
 const PUBLISH_MS = 5000;
+const APPLY_MS = 10_000;
+/** The longest a check can take, if every part needs all of its time. */
+export const LONGEST_CHECK_MS =
+  READ_MS +
+  SLOT_MS +
+  (MAX_TIMEOUT_MS + PROBE_EXTRA_MS) +
+  SAVE_MS +
+  PUBLISH_MS +
+  APPLY_MS;
 /**
  * A run this late is still checked, even if its interval is shorter. It leaves
  * time to recover the job of a worker that died.
@@ -21,13 +34,14 @@ const MIN_TOO_OLD_MS = 2 * 60_000;
 export type Outcome =
   /** Probed now, whether the site is up or down. */
   | 'saved'
-  /** An earlier job had saved it, so it was only published. */
+  /** An earlier job had saved it, so it was only published and applied. */
   | 'already_saved'
   | 'deleted'
   | 'paused'
   | 'too_old'
   /** Not probed. Try the same job again soon. */
   | 'host_full'
+  /** Not probed, or saved but not applied. The same job can do the rest. */
   | 'database_down'
   | 'redis_down';
 
@@ -36,6 +50,8 @@ export interface CheckParts {
   probe: (input: ProbeInput) => Promise<ProbeResult>;
   save: (run: Run, result: ProbeResult) => Promise<CheckResult | null>;
   publish: (row: CheckResult) => Promise<void>;
+  /** Updates the monitor's state and incident from the saved results. */
+  apply: (run: Run) => Promise<unknown>;
   hosts: Pick<HostLimit, 'take' | 'release'>;
   /** Called just before each probe, so that repeats can be counted. */
   onProbe: (run: Run) => void;
@@ -61,7 +77,7 @@ export async function runCheck(
     case 'saved':
       // The job that saved it may have died before it could publish.
       await publish(current.row);
-      return 'already_saved';
+      return (await apply()) ? 'already_saved' : 'database_down';
   }
 
   const { target } = current;
@@ -76,7 +92,7 @@ export async function runCheck(
   });
   if (!row) return 'deleted';
   await publish(row);
-  return 'saved';
+  return (await apply()) ? 'saved' : 'database_down';
 
   /** Null if Postgres can't be reached. Nothing has been checked then. */
   async function readState(): Promise<CheckState | null> {
@@ -126,6 +142,26 @@ export async function runCheck(
       if (host !== null && slot !== null) {
         parts.hosts.release(host, slot).catch(() => {});
       }
+    }
+  }
+
+  /**
+   * False if Postgres can't be reached. It is tried only once, because the job
+   * is put back then, and finds the saved row without a new probe.
+   */
+  async function apply(): Promise<boolean> {
+    try {
+      await withTimeout(
+        parts.apply(run),
+        APPLY_MS,
+        `no answer from Postgres in ${APPLY_MS / 1000} s`,
+      );
+      return true;
+    } catch (error) {
+      if (isConnectionError(error) || error instanceof TimeLimitError) {
+        return false;
+      }
+      throw error;
     }
   }
 
