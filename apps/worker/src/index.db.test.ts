@@ -102,6 +102,7 @@ function startWorker(env: {
   CHECK_CONCURRENCY?: string;
   LOG_CHECKS?: string;
   ONLINE_CHECK_URLS?: string;
+  TELEGRAM_BOT_TOKEN?: string;
 }) {
   const worker = spawn(
     process.execPath,
@@ -538,3 +539,18 @@ test('two workers end the incident of a monitor that is paused while they run', 
   expect(stopped.map(({ code }) => code)).toEqual([0, 0]);
   for (const worker of both) expect(worker.output()).not.toMatch(FAILURE);
 }, 40_000);
+
+test('reports a bot token with a wrong format without showing it', async () => {
+  const worker = startWorker({
+    DATABASE_URL: postgresUrl,
+    REDIS_URL: redisUrl,
+    TELEGRAM_BOT_TOKEN: '123456789:made-up-but-too-short',
+  });
+
+  expect(await worker.exitCode()).toBe(1);
+  await vi.waitFor(() =>
+    expect(worker.output()).toBe(
+      'TELEGRAM_BOT_TOKEN does not have the format of a bot token.\n',
+    ),
+  );
+}, 15_000);

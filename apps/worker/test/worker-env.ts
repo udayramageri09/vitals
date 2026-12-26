@@ -1,4 +1,4 @@
-import { readOnlineUrls } from '../src/config.ts';
+import { isLoopback, readOnlineUrls } from '../src/config.ts';
 
 /**
  * The environment for a real worker process in a test or benchmark. Start every
@@ -13,7 +13,7 @@ export function workerEnv(
 ): NodeJS.ProcessEnv {
   for (const url of readOnlineUrls(settings.ONLINE_CHECK_URLS)) {
     const { hostname } = new URL(url);
-    if (!hostname.startsWith('127.')) {
+    if (!isLoopback(hostname)) {
       throw new Error(`Refusing to start a worker that contacts ${hostname}.`);
     }
   }

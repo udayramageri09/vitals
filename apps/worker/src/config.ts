@@ -1,3 +1,5 @@
+import type { TelegramSettings } from './telegram.ts';
+
 export interface Config {
   databaseUrl: string;
   redisUrl: string;
@@ -7,6 +9,8 @@ export interface Config {
   logChecks: boolean;
   /** Sites that are asked for an answer to see if we are online ourselves. */
   onlineUrls: string[];
+  /** Null if there is no bot token, so alerts are off. */
+  telegram: TelegramSettings | null;
 }
 
 /**
@@ -29,7 +33,49 @@ export function readConfig(env: NodeJS.ProcessEnv): Config {
     checkConcurrency: readCheckConcurrency(env.CHECK_CONCURRENCY),
     logChecks: env.LOG_CHECKS === '1',
     onlineUrls: readOnlineUrls(env.ONLINE_CHECK_URLS),
+    telegram: readTelegram(env.TELEGRAM_BOT_TOKEN, env.TELEGRAM_API_URL),
   };
+}
+
+function readTelegram(
+  token: string | undefined,
+  url: string | undefined,
+): TelegramSettings | null {
+  const apiUrl = readTelegramUrl(url || 'https://api.telegram.org');
+  if (!token) return null;
+  // Such as 123456789:AAF... from BotFather.
+  if (!/^\d+:[A-Za-z0-9_-]{30,}$/.test(token)) {
+    throw new Error(
+      'TELEGRAM_BOT_TOKEN does not have the format of a bot token.',
+    );
+  }
+  return { token, apiUrl };
+}
+
+/** The token is part of every URL, so it must not travel unencrypted. */
+function readTelegramUrl(value: string): string {
+  const url = URL.canParse(value) ? new URL(value) : null;
+  const isSafe =
+    url?.protocol === 'https:' ||
+    (url?.protocol === 'http:' && isLoopback(url.hostname));
+  if (!url || !isSafe || url.username || url.password) {
+    throw new Error(
+      'TELEGRAM_API_URL must start with https://, or be on this machine.',
+    );
+  }
+  if (url.search || url.hash) {
+    throw new Error('TELEGRAM_API_URL must not have a ? or # part.');
+  }
+  return url.href.replace(/\/+$/, '');
+}
+
+/** For a hostname from new URL(), which writes every IPv4 address in full. */
+export function isLoopback(hostname: string): boolean {
+  return (
+    hostname === 'localhost' ||
+    hostname === '[::1]' ||
+    /^127\.\d+\.\d+\.\d+$/.test(hostname)
+  );
 }
 
 /** One or more URLs, separated by commas. */
