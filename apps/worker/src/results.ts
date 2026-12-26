@@ -53,7 +53,7 @@ export async function saveResult(
   result: ProbeResult,
 ): Promise<CheckResult | null> {
   const { monitorId, scheduledAt } = run;
-  const row = { monitorId, scheduledAt, ...result };
+  const row = { monitorId, scheduledAt, isRecheck: false, ...result };
   try {
     const { count } = await db.checkResult.createMany({
       data: row,

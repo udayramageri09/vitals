@@ -23,7 +23,7 @@ const down: ProbeResult = {
   statusCode: null,
   certExpiresAt: null,
 };
-const row: CheckResult = { ...run, ...down };
+const row: CheckResult = { ...run, ...down, isRecheck: false };
 
 const ready = (intervalSeconds = 60): CheckState => ({
   state: 'ready',
