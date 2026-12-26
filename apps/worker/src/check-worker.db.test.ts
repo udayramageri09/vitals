@@ -12,6 +12,8 @@ import {
 import { resetDatabase } from '../../../packages/db/test/reset.ts';
 import { testTarget } from '../../../packages/db/test/test-url.ts';
 import { startHttpServer } from '../../../packages/probe/test/http-server.ts';
+import { checkTestRedisUrl } from '../test/redis-url.ts';
+import { createProxy } from '../test/proxy.ts';
 import { dropPartitions } from '../test/partitions.ts';
 import { connectTestRedis, resetRedis } from '../test/redis.ts';
 import type { CheckParts } from './check.ts';
@@ -373,4 +375,34 @@ test('stopping gives back a slow check, and another worker finishes it', async (
   startWorker({ times: { lockMs: 60_000, stalledMs: 60_000 } });
   await waitForState(run, 'completed');
   expect(await rows()).toHaveLength(1);
+});
+
+test('stopping while Redis is down still saves a check that ends in time', async () => {
+  site.ms = 500;
+  const proxy = await createProxy(
+    new URL(checkTestRedisUrl(process.env.TEST_REDIS_URL)),
+  );
+  await proxy.up();
+  const connection = redis.duplicate({
+    port: Number(new URL(proxy.url).port),
+    host: '127.0.0.1',
+    maxRetriesPerRequest: null,
+  });
+  connection.on('error', () => {});
+  const run = await addMonitor();
+  await addJobs(queue, [run]);
+  const worker = startWorker({ connection, times: { graceMs: 3000 } });
+  await vi.waitFor(() => expect(server.paths).toHaveLength(1));
+  await proxy.down();
+  await vi.waitFor(() => expect(connection.status).not.toBe('ready'));
+
+  await worker.stop();
+  connection.disconnect();
+
+  expect(await rows()).toHaveLength(1);
+  // With Redis back, another worker finds the job and finishes it.
+  const other = startWorker();
+  await waitForState(run, 'completed');
+  expect(await outcomeOf(run)).toBe('already_saved');
+  expect(other.probed).toEqual([]);
 });

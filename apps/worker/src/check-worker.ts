@@ -1,3 +1,4 @@
+import { setTimeout as sleep } from 'node:timers/promises';
 import type { Db } from '@vitals/db';
 import { probe } from '@vitals/probe';
 import { DelayedError, isNotConnectionError, Worker, type Job } from 'bullmq';
@@ -103,7 +104,8 @@ export function startCheckWorker(options: CheckWorkerOptions): CheckWorker {
         for (const check of running) check.abort(GIVE_BACK);
       }, graceMs);
       try {
-        await worker.close();
+        if (connection.status === 'ready') await worker.close();
+        else await stopWithoutRedis();
       } finally {
         clearTimeout(grace);
         clearInterval(summary);
@@ -111,6 +113,17 @@ export function startCheckWorker(options: CheckWorkerOptions): CheckWorker {
       }
     },
   };
+
+  /**
+   * Without Redis, close() would wait until it is back. Results can still be
+   * saved, but the jobs can't be finished or given back. Once Redis is back,
+   * their locks run out and another worker takes them.
+   */
+  async function stopWithoutRedis(): Promise<void> {
+    await worker.pause(true); // Takes no more jobs, and doesn't wait.
+    while (running.size > 0 && !givingBack) await sleep(50);
+    await worker.close(true);
+  }
 
   async function processJob(
     job: Job<CheckJob, Outcome>,
