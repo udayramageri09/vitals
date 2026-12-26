@@ -125,6 +125,8 @@ function startWorker(env: {
     probed: () => [...output.matchAll(/^Probe (\S+)$/gm)].map(([, id]) => id!),
     signal: (signal: NodeJS.Signals) => worker.kill(signal),
     running: () => worker.exitCode === null && worker.signalCode === null,
+    /** Waits until it ends by itself, and returns its exit code. */
+    exitCode: async () => ((await exited) as [number | null])[0],
     async stop(signal: NodeJS.Signals) {
       const start = Date.now();
       worker.kill(signal);
@@ -242,11 +244,10 @@ test('two workers starting together both start cleanly', async () => {
 
 test('exits with an error if a setting is missing', async () => {
   const worker = startWorker({ DATABASE_URL: '', REDIS_URL: redisUrl });
-  await vi.waitFor(() => expect(worker.output()).toContain('DATABASE_URL'), {
-    timeout: 10_000,
-  });
 
-  expect((await worker.stop('SIGTERM')).code).toBe(1);
+  // No signal: one that arrived early would end it without an exit code.
+  expect(await worker.exitCode()).toBe(1);
+  await vi.waitFor(() => expect(worker.output()).toContain('DATABASE_URL'));
 }, 15_000);
 
 test('with CHECK_CONCURRENCY=0 it only queues jobs', async () => {
