@@ -1,3 +1,4 @@
+import type { Status } from '@vitals/alerts';
 import { Queue } from 'bullmq';
 import type { Redis } from 'ioredis';
 import { runId, type DueSet, type Run } from './due-set.ts';
@@ -27,6 +28,13 @@ export interface CheckJob {
   monitorId: number;
   /** Epoch milliseconds, because job data is stored as JSON. */
   scheduledAt: number;
+  /** Only for a re-check. `since` is in epoch milliseconds too. */
+  recheck?: { status: Status; since: number };
+}
+
+/** A run, and for a re-check also the state that it was queued for. */
+export interface CheckRun extends Run {
+  recheck?: { status: Status; since: Date };
 }
 
 export type CheckQueue = Queue<CheckJob>;
@@ -90,6 +98,39 @@ export async function addJobs(
   const stillBlocked =
     released.length > 0 ? await tryAddJobs(queue, released) : [];
   return runs.length - blocked.length + released.length - stillBlocked.length;
+}
+
+/**
+ * Queues a re-check for its scheduled time. It has no deduplication ID, so an
+ * unfinished job of the monitor doesn't block it, and it doesn't block the
+ * monitor's normal runs. Its job ID comes from the run, so asking for the same
+ * re-check again adds nothing.
+ */
+export async function addRecheck(
+  queue: CheckQueue,
+  { monitorId, scheduledAt, recheck }: Required<CheckRun>,
+  now = new Date(),
+): Promise<void> {
+  await queue.add(
+    'check',
+    {
+      monitorId,
+      scheduledAt: scheduledAt.getTime(),
+      recheck: { status: recheck.status, since: recheck.since.getTime() },
+    },
+    {
+      jobId: runId({ monitorId, scheduledAt }),
+      delay: Math.max(0, scheduledAt.getTime() - now.getTime()),
+    },
+  );
+}
+
+/** Reads a job back into the run it was made from. */
+export function runOf({ monitorId, scheduledAt, recheck }: CheckJob): CheckRun {
+  const run = { monitorId, scheduledAt: new Date(scheduledAt) };
+  if (!recheck) return run;
+  const { status, since } = recheck;
+  return { ...run, recheck: { status, since: new Date(since) } };
 }
 
 /** Returns the runs that were ignored, with the ID of the unfinished job. */

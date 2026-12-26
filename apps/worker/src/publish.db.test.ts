@@ -24,6 +24,7 @@ const row: CheckResult = {
   ttfbMs: 60,
   statusCode: 503,
   certExpiresAt: null,
+  isRecheck: false,
 };
 
 test('a listener gets the whole row as JSON', async () => {

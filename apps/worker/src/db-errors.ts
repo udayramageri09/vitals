@@ -1,14 +1,17 @@
 /**
- * Prisma: can't reach the server, timed out, the connection was closed, or no
- * connection became free in time.
+ * Prisma: can't reach the server, timed out, the connection was closed, no
+ * connection became free in time, a transaction took too long, or it was ended
+ * because of a deadlock.
  */
-const PRISMA_CODES = new Set(['P1001', 'P1002', 'P1008', 'P1017', 'P2024']);
+const PRISMA_CODES = new Set([
+  ...['P1001', 'P1002', 'P1008', 'P1017', 'P2024', 'P2028', 'P2034'],
+]);
 
 /**
  * Postgres: connection lost (class 08), too many connections, and shutting
- * down, crashed or starting up.
+ * down, crashed or starting up. Also a deadlock, for raw queries.
  */
-const POSTGRES_CODES = /^(08...|53300|57P0[123])$/;
+const POSTGRES_CODES = /^(08...|53300|57P0[123]|40P01)$/;
 
 /** The driver's own errors have no code, only a message. */
 const DRIVER_MESSAGES =

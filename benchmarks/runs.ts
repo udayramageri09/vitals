@@ -1,3 +1,11 @@
+/** Reads a line that a worker logs before a probe, if LOG_CHECKS is on. */
+export function parseStart(
+  line: string,
+): { id: string; isRecheck: boolean } | null {
+  const [, kind, id] = /^(Probe|Re-check) (\d+-\d+)$/.exec(line) ?? [];
+  return id ? { id, isRecheck: kind === 'Re-check' } : null;
+}
+
 /** The part of a job ID that says which run it is: monitor and time. */
 export function parseRunId(id: string): { monitorId: number; at: number } {
   const match = /^(\d+)-(\d+)$/.exec(id);

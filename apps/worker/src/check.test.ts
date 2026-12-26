@@ -1,7 +1,9 @@
+import { INITIAL_STATE, type AlertState } from '@vitals/alerts';
 import type { CheckResult } from '@vitals/db';
 import type { ProbeResult } from '@vitals/probe';
 import { afterEach, beforeEach, expect, test, vi } from 'vitest';
-import { runCheck, type CheckParts } from './check.ts';
+import { JOB_MS } from './check-worker.ts';
+import { LONGEST_CHECK_MS, runCheck, type CheckParts } from './check.ts';
 import type { CheckState } from './results.ts';
 
 const now = new Date('2026-12-25T10:00:00Z');
@@ -23,7 +25,7 @@ const down: ProbeResult = {
   statusCode: null,
   certExpiresAt: null,
 };
-const row: CheckResult = { ...run, ...down };
+const row: CheckResult = { ...run, ...down, isRecheck: false };
 
 const ready = (intervalSeconds = 60): CheckState => ({
   state: 'ready',
@@ -53,8 +55,11 @@ function parts(changes: Partial<CheckParts> = {}) {
   const all = {
     read: () => Promise.resolve(ready()),
     probe: () => Promise.resolve(down),
+    isOnline: () => Promise.resolve(true),
     save: () => Promise.resolve(row),
     publish: () => Promise.resolve(),
+    apply: () => Promise.resolve(null),
+    queueRecheck: () => Promise.resolve(),
     hosts: {
       take: () => Promise.resolve('slot'),
       release: () => Promise.resolve(),
@@ -74,8 +79,11 @@ function parts(changes: Partial<CheckParts> = {}) {
   return {
     read: note('read', all.read),
     probe: note('probe', all.probe),
+    isOnline: note('isOnline', all.isOnline),
     save: note('save', all.save),
     publish: note('publish', all.publish),
+    apply: note('apply', all.apply),
+    queueRecheck: note('queueRecheck', all.queueRecheck),
     hosts: {
       take: note('take', all.hosts.take),
       release: note('release', all.hosts.release),
@@ -99,9 +107,12 @@ test('a site that is down is saved and published', async () => {
     'onProbe',
     'probe',
     'release',
+    'isOnline',
     'save',
     'publish',
+    'apply',
   ]);
+  expect(p.apply).toHaveBeenCalledWith(run);
   expect(p.probe).toHaveBeenCalledWith({
     type: 'http',
     target: 'http://Example.com/',
@@ -174,12 +185,12 @@ test('a run that is already saved is published without a probe', async () => {
 
   // However old it is.
   expect(await check(p, minutesAgo(600))).toBe('already_saved');
-  expect(calls).toEqual(['read', 'publish']);
+  expect(calls).toEqual(['read', 'publish', 'apply']);
   expect(p.publish).toHaveBeenCalledWith(row);
 });
 
-test.each(['paused', 'deleted'] as const)(
-  'a %s monitor is not checked',
+test.each(['paused', 'deleted', 'state_changed'] as const)(
+  'nothing is probed if the answer is "%s"',
   async (state) => {
     const p = parts({ read: () => Promise.resolve({ state }) });
 
@@ -193,6 +204,137 @@ test('a monitor deleted during the check publishes nothing', async () => {
 
   expect(await check(p)).toBe('deleted');
   expect(p.publish).not.toHaveBeenCalled();
+  expect(p.apply).not.toHaveBeenCalled();
+});
+
+test.each([
+  ['a new result', 'ready', 'refuses', () => Promise.reject(noReply())],
+  ['a new result', 'ready', 'hangs', never],
+  ['a saved result', 'saved', 'refuses', () => Promise.reject(noReply())],
+] as const)(
+  'if applying %s (%s) fails because Postgres %s, the job is done again',
+  async (_name, state, _how, apply) => {
+    const p = parts({
+      read: () => Promise.resolve(state === 'saved' ? { state, row } : ready()),
+      apply,
+    });
+
+    const outcome = check(p);
+    await vi.advanceTimersByTimeAsync(10_000);
+
+    expect(await outcome).toBe('database_down');
+    expect(p.publish).toHaveBeenCalledTimes(1);
+    expect(p.apply).toHaveBeenCalledTimes(1);
+  },
+);
+
+test('a bug while applying fails the check, but the result is published', async () => {
+  const p = parts({ apply: () => Promise.reject(new TypeError('a bug')) });
+
+  await expect(check(p)).rejects.toThrow('a bug');
+  expect(p.publish).toHaveBeenCalledTimes(1);
+});
+
+test('a failure while vitals is offline is not saved', async () => {
+  const p = parts({ isOnline: () => Promise.resolve(false) });
+
+  expect(await check(p)).toBe('vitals_offline');
+  // The slot is free before the online test, which can take seconds.
+  expect(calls).toEqual([
+    ...['read', 'take', 'onProbe', 'probe', 'release', 'isOnline'],
+  ]);
+});
+
+test('the online test starts only after the probe has failed', async () => {
+  const probed = Promise.withResolvers<ProbeResult>();
+  const p = parts({ probe: () => probed.promise });
+
+  const outcome = check(p);
+  await vi.advanceTimersByTimeAsync(9000);
+  expect(p.isOnline).not.toHaveBeenCalled();
+  probed.resolve(down);
+
+  expect(await outcome).toBe('saved');
+  expect(p.isOnline).toHaveBeenCalledTimes(1);
+});
+
+test.each([
+  ['is up', { ok: true, failureReason: null }],
+  ['is up, with a status', { ok: true, failureReason: null, statusCode: 200 }],
+  ['sent an error', { failureReason: 'http_status', statusCode: 500 }],
+] as const)('no online test if the site %s', async (_name, changes) => {
+  const p = parts({
+    probe: () => Promise.resolve({ ...down, ...changes }),
+    isOnline: () => Promise.resolve(false),
+  });
+
+  expect(await check(p)).toBe('saved');
+  expect(p.isOnline).not.toHaveBeenCalled();
+});
+
+/** The state after the row above, which was the first failure. */
+const suspect: AlertState = {
+  ...INITIAL_STATE,
+  status: 'suspect',
+  since: row.startedAt,
+  reason: 'connection_refused',
+  lastScheduledAt: row.scheduledAt,
+};
+
+test.each(['ready', 'saved'] as const)(
+  'a row that changed the state asks for a re-check (%s)',
+  async (state) => {
+    const p = parts({
+      read: () => Promise.resolve(state === 'saved' ? { state, row } : ready()),
+      apply: () => Promise.resolve(suspect),
+    });
+
+    await check(p);
+
+    // The same each time: 5 s after the check ended, which took 12 ms.
+    expect(p.queueRecheck.mock.calls).toEqual([
+      [
+        {
+          monitorId: 7,
+          scheduledAt: new Date(now.getTime() + 5012),
+          recheck: { status: 'suspect', since: now },
+        },
+      ],
+    ]);
+  },
+);
+
+test('no re-check if a newer row was the last one applied', async () => {
+  const newer = { ...suspect, lastScheduledAt: new Date(now.getTime() + 1) };
+  const p = parts({ apply: () => Promise.resolve(newer) });
+
+  expect(await check(p)).toBe('saved');
+  expect(p.queueRecheck).not.toHaveBeenCalled();
+});
+
+test.each([
+  ['fails', () => Promise.reject(new Error('Redis is down'))],
+  ['hangs', never],
+])(
+  'if queuing the re-check %s, the check still counts as saved',
+  async (_, queueRecheck) => {
+    const p = parts({ apply: () => Promise.resolve(suspect), queueRecheck });
+
+    const outcome = check(p);
+    await vi.advanceTimersByTimeAsync(5000);
+
+    expect(await outcome).toBe('saved');
+    expect(p.log.error).toHaveBeenCalledWith(
+      expect.stringContaining('Re-check of monitor 7 not queued'),
+    );
+  },
+);
+
+test('a job has time for all parts of the slowest check', () => {
+  // 15 read + 5 slot + 35 probe + 5 online + 30 save + 5 publish + 10 apply
+  // + 5 queue the re-check
+  expect(LONGEST_CHECK_MS).toBe(110_000);
+  expect(JOB_MS).toBeGreaterThan(LONGEST_CHECK_MS);
 });
 
 test.each([

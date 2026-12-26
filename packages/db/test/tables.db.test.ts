@@ -16,6 +16,12 @@ afterAll(async () => {
 
 const minutes = (n: number) => new Date(Date.UTC(2026, 0, 1, 0, n));
 
+const message = {
+  kind: 'down',
+  chatId: '42',
+  text: 'Example is down',
+} as const;
+
 function createUser(githubId = 1n) {
   return db.user.create({ data: { githubId, login: 'uday' } });
 }
@@ -39,21 +45,30 @@ test('the rules that Prisma cannot express are in the database', async () => {
   const checks = await db.$queryRaw`
     SELECT conname::text AS name FROM pg_constraint
     WHERE contype = 'c' AND conrelid IN (
-      'monitors'::regclass, 'incidents'::regclass, 'check_results'::regclass)
+      'users'::regclass, 'monitors'::regclass, 'monitor_states'::regclass,
+      'incidents'::regclass, 'notifications'::regclass,
+      'check_results'::regclass)
     ORDER BY 1`;
   const partialIndexes = await db.$queryRaw`
     SELECT indexrelid::regclass::text AS name, indisunique AS "isUnique"
     FROM pg_index WHERE indpred IS NOT NULL
-      AND indrelid = 'incidents'::regclass`;
+      AND indrelid IN ('incidents'::regclass, 'notifications'::regclass)
+    ORDER BY 1`;
 
   expect(checks).toEqual([
     { name: 'check_results_failure_reason_check' },
+    { name: 'incidents_close_reason_check' },
     { name: 'incidents_closed_after_opened_check' },
+    { name: 'monitor_states_reason_check' },
+    { name: 'monitor_states_since_check' },
     { name: 'monitors_interval_check' },
     { name: 'monitors_timeout_check' },
+    { name: 'notifications_one_end_check' },
+    { name: 'users_telegram_chat_id_check' },
   ]);
   expect(partialIndexes).toEqual([
     { name: 'incidents_one_open_key', isUnique: true },
+    { name: 'notifications_waiting_idx', isUnique: false },
   ]);
 });
 
@@ -203,7 +218,15 @@ test.each(['user', 'monitor'])(
     });
     for (const monitorId of [monitor.id, kept.id]) {
       await db.incident.create({
-        data: { monitorId, openedAt: minutes(0), cause: 'timeout' },
+        data: {
+          monitorId,
+          openedAt: minutes(0),
+          cause: 'timeout',
+          notifications: { create: message },
+        },
+      });
+      await db.monitorState.create({
+        data: { monitorId, status: 'down', lastScheduledAt: minutes(0) },
       });
     }
 
@@ -214,9 +237,94 @@ test.each(['user', 'monitor'])(
     }
 
     expect(await db.monitor.findMany()).toMatchObject([{ id: kept.id }]);
-    expect(await db.incident.findMany()).toMatchObject([
+    expect(
+      await db.incident.findMany({ include: { notifications: true } }),
+    ).toMatchObject([{ monitorId: kept.id, notifications: [message] }]);
+    expect(await db.notification.count()).toBe(1);
+    expect(await db.monitorState.findMany()).toMatchObject([
       { monitorId: kept.id },
     ]);
     expect(await db.user.count()).toBe(deleted === 'user' ? 1 : 2);
   },
 );
+
+test('each change of an incident has at most one message', async () => {
+  const { id: monitorId } = await createMonitor();
+  const { id: incidentId } = await db.incident.create({
+    data: { monitorId, openedAt: minutes(0), cause: 'timeout' },
+  });
+  await db.notification.create({ data: { ...message, incidentId } });
+  await db.notification.create({
+    data: { ...message, incidentId, kind: 'up' },
+  });
+
+  await expect(
+    db.notification.create({ data: { ...message, incidentId } }),
+  ).rejects.toMatchObject({ code: 'P2002' });
+});
+
+test('a message cannot be both sent and given up', async () => {
+  const { id: monitorId } = await createMonitor();
+
+  await expect(
+    db.incident.create({
+      data: {
+        monitorId,
+        openedAt: minutes(0),
+        cause: 'timeout',
+        notifications: {
+          create: { ...message, sentAt: minutes(1), failedAt: minutes(1) },
+        },
+      },
+    }),
+  ).rejects.toThrow('notifications_one_end_check');
+});
+
+test('an open incident cannot have a reason for closing', async () => {
+  const { id: monitorId } = await createMonitor();
+  const data = {
+    monitorId,
+    openedAt: minutes(0),
+    cause: 'timeout',
+    closeReason: 'paused',
+  } as const;
+
+  await expect(db.incident.create({ data })).rejects.toThrow(
+    'incidents_close_reason_check',
+  );
+  await db.incident.create({ data: { ...data, closedAt: minutes(1) } });
+});
+
+test('a chat ID can be larger than an int or negative, and works in JSON', async () => {
+  const { id } = await createUser();
+  for (const telegramChatId of ['7000000000', '-1001234567890']) {
+    const user = await db.user.update({
+      where: { id },
+      data: { telegramChatId },
+      select: { telegramChatId: true },
+    });
+    expect(JSON.parse(JSON.stringify(user))).toEqual({ telegramChatId });
+  }
+
+  await expect(
+    db.user.update({ where: { id }, data: { telegramChatId: '@uday' } }),
+  ).rejects.toThrow('users_telegram_chat_id_check');
+});
+
+test.each([
+  [{ status: 'up' }, null],
+  [{ status: 'suspect', since: minutes(0), reason: 'timeout' }, null],
+  [{ status: 'recovering', since: minutes(0) }, null],
+  [{ status: 'down', since: minutes(0) }, 'monitor_states_since_check'],
+  [{ status: 'recovering' }, 'monitor_states_since_check'],
+  [{ status: 'suspect', since: minutes(0) }, 'monitor_states_reason_check'],
+  [{ status: 'down', reason: 'timeout' }, 'monitor_states_reason_check'],
+] as const)('the state %j breaks the rule: %s', async (state, rule) => {
+  const { id: monitorId } = await createMonitor();
+  const saved = db.monitorState.create({
+    data: { monitorId, lastScheduledAt: minutes(0), ...state },
+  });
+
+  if (rule) await expect(saved).rejects.toThrow(rule);
+  else await expect(saved).resolves.toMatchObject(state);
+});

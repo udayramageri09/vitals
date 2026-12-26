@@ -110,7 +110,7 @@ test('a deleted monitor has nothing to check or publish', async () => {
 test('a down site is saved as a row, and that row is returned', async () => {
   const saved = await saveResult(db, run, down);
 
-  expect(saved).toEqual({ ...run, ...down });
+  expect(saved).toEqual({ ...run, ...down, isRecheck: false });
   expect(await db.checkResult.findMany()).toEqual([saved]);
 });
 
@@ -155,7 +155,7 @@ test('a retry returns the row whose insert only seemed to fail', async () => {
 
     const saved = await saveResult(client, run, down);
 
-    expect(saved).toEqual({ ...run, ...down });
+    expect(saved).toEqual({ ...run, ...down, isRecheck: false });
     expect(await db.checkResult.findMany()).toEqual([saved]);
   } finally {
     await client.$disconnect();

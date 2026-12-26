@@ -3,17 +3,24 @@ import type { Db } from '@vitals/db';
 import { probe } from '@vitals/probe';
 import { DelayedError, isNotConnectionError, Worker, type Job } from 'bullmq';
 import type { Redis } from 'ioredis';
+import { applyResults } from './apply-results.ts';
 import { runCheck, type CheckParts, type Outcome } from './check.ts';
-import type { Run } from './due-set.ts';
 import { HostLimit } from './host-limit.ts';
 import { describeError, type Log } from './loop.ts';
 import { publishResult } from './publish.ts';
-import { CHECK_QUEUE, type CheckJob } from './queue.ts';
+import {
+  addRecheck,
+  CHECK_QUEUE,
+  runOf,
+  type CheckJob,
+  type CheckQueue,
+  type CheckRun,
+} from './queue.ts';
 import { readCheck, saveResult } from './results.ts';
 import { TimeLimitError } from './time-limit.ts';
 
 const SUMMARY_MS = 60_000;
-/** While Postgres or Redis doesn't answer. */
+/** While Postgres, Redis or the internet can't be reached. */
 const OUTAGE_RETRY_MS = 5000;
 /**
  * How many times a job may lose its worker. The default of 1 fails it for good
@@ -23,13 +30,18 @@ const MAX_STALLED = 3;
 /** Why a check is stopped when the worker shuts down. */
 const GIVE_BACK = new Error('The worker is stopping.');
 
+export const JOB_MS = 120_000;
+
 const DEFAULT_TIMES = {
   /** If a worker dies, its jobs are free for others after this long. */
   lockMs: 15_000,
   /** How often to look for the jobs of dead workers. */
   stalledMs: 10_000,
-  /** The longest one job may take. The scheduler gives up on it at 5 min. */
-  jobMs: 90_000,
+  /**
+   * The longest one job may take. It must be more than LONGEST_CHECK_MS, and
+   * the scheduler gives up on a job at 5 min.
+   */
+  jobMs: JOB_MS,
   /** How long running checks may still take once the worker stops. */
   graceMs: 5000,
 };
@@ -52,18 +64,35 @@ export interface CheckWorker {
   bullWorker: Worker<CheckJob, Outcome>;
 }
 
+export interface CheckPartsOptions {
+  db: Db;
+  redis: Redis;
+  queue: CheckQueue;
+  isOnline: () => Promise<boolean>;
+  /** False without a bot token. */
+  alertsOn: boolean;
+  log: Log;
+  onProbe?: (run: CheckRun) => void;
+}
+
 /** The real parts of a check. */
-export function createCheckParts(
-  db: Db,
-  redis: Redis,
-  log: Log,
-  onProbe: (run: Run) => void = () => {},
-): CheckParts {
+export function createCheckParts({
+  db,
+  redis,
+  queue,
+  isOnline,
+  alertsOn,
+  log,
+  onProbe = () => {},
+}: CheckPartsOptions): CheckParts {
   return {
     read: (run) => readCheck(db, run),
     probe,
+    isOnline,
     save: (run, result) => saveResult(db, run, result),
     publish: (row) => publishResult(redis, row),
+    apply: (run) => applyResults(db, run, { alertsOn }),
+    queueRecheck: (run) => addRecheck(queue, run),
     hosts: new HostLimit(redis),
     onProbe,
     log,
@@ -136,7 +165,6 @@ export function startCheckWorker(options: CheckWorkerOptions): CheckWorker {
     job: Job<CheckJob, Outcome>,
     token?: string,
   ): Promise<Outcome> {
-    const { monitorId, scheduledAt } = job.data;
     const check = new AbortController();
     if (givingBack) check.abort(GIVE_BACK);
     const limit = setTimeout(
@@ -150,11 +178,7 @@ export function startCheckWorker(options: CheckWorkerOptions): CheckWorker {
       // The race ends the job even if a part of the check ignores the signal.
       outcome = await Promise.race([
         rejectOnAbort(check.signal),
-        runCheck(
-          { monitorId, scheduledAt: new Date(scheduledAt) },
-          parts,
-          check.signal,
-        ),
+        runCheck(runOf(job.data), parts, check.signal),
       ]);
     } catch (error) {
       if (error !== GIVE_BACK) throw error;
@@ -170,7 +194,11 @@ export function startCheckWorker(options: CheckWorkerOptions): CheckWorker {
       // Random, so jobs for the same host don't all come back together.
       return await putBack(job, token, 1000 + Math.random() * 1000);
     }
-    if (outcome === 'database_down' || outcome === 'redis_down') {
+    if (
+      outcome === 'database_down' ||
+      outcome === 'redis_down' ||
+      outcome === 'vitals_offline'
+    ) {
       return await putBack(job, token, OUTAGE_RETRY_MS);
     }
     return outcome;
@@ -215,9 +243,11 @@ function noCounts() {
     deleted: 0,
     paused: 0,
     too_old: 0,
+    state_changed: 0,
     host_full: 0,
     database_down: 0,
     redis_down: 0,
+    vitals_offline: 0,
     given_back: 0,
     failed: 0,
   };

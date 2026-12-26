@@ -1,4 +1,5 @@
 export { createDb, type Db } from './client.ts';
+export { databaseLabel } from './database-label.ts';
 export type { CheckResult } from './generated/client.ts';
 export {
   maintainPartitions,

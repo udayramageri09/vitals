@@ -17,9 +17,11 @@ import { resetDatabase } from '../../../packages/db/test/reset.ts';
 import { testTarget } from '../../../packages/db/test/test-url.ts';
 import { startHttpServer } from '../../../packages/probe/test/http-server.ts';
 import { dropPartitions, listPartitions } from '../test/partitions.ts';
+import { FAKE_TOKEN, reply, startFakeTelegram } from '../test/fake-telegram.ts';
 import { createProxy } from '../test/proxy.ts';
 import { checkTestRedisUrl } from '../test/redis-url.ts';
 import { connectTestRedis, resetRedis } from '../test/redis.ts';
+import { workerEnv } from '../test/worker-env.ts';
 import { runId } from './due-set.ts';
 import { createCheckQueue } from './queue.ts';
 
@@ -36,11 +38,14 @@ const answer: RequestListener = (_request, response) => {
 };
 type Server = Awaited<ReturnType<typeof startHttpServer>>;
 let server: Server;
+/** Always answers, so the workers think that they are online. */
+let online: Server;
 /** Sites of one test only. */
 const ownSites: Server[] = [];
 
 beforeAll(async () => {
   server = await startHttpServer(answer);
+  online = await startHttpServer((_request, response) => response.end());
 });
 
 beforeEach(async () => {
@@ -70,6 +75,7 @@ afterEach(() => {
 
 afterAll(async () => {
   server.close();
+  online.close();
   await dropPartitions(db);
   await db.$disconnect();
   await queue.close();
@@ -96,11 +102,20 @@ function startWorker(env: {
   REDIS_URL: string;
   CHECK_CONCURRENCY?: string;
   LOG_CHECKS?: string;
+  ONLINE_CHECK_URLS?: string;
+  TELEGRAM_BOT_TOKEN?: string;
+  TELEGRAM_API_URL?: string;
+  NODE_OPTIONS?: string;
 }) {
   const worker = spawn(
     process.execPath,
     [fileURLToPath(new URL('index.ts', import.meta.url))],
-    { env: { PATH: process.env.PATH, ...env } },
+    {
+      env: workerEnv({
+        ONLINE_CHECK_URLS: `http://127.0.0.1:${online.port}/`,
+        ...env,
+      }),
+    },
   );
   workers.push(worker);
   let output = '';
@@ -114,6 +129,8 @@ function startWorker(env: {
     probed: () => [...output.matchAll(/^Probe (\S+)$/gm)].map(([, id]) => id!),
     signal: (signal: NodeJS.Signals) => worker.kill(signal),
     running: () => worker.exitCode === null && worker.signalCode === null,
+    /** Waits until it ends by itself, and returns its exit code. */
+    exitCode: async () => ((await exited) as [number | null])[0],
     async stop(signal: NodeJS.Signals) {
       const start = Date.now();
       worker.kill(signal);
@@ -231,11 +248,10 @@ test('two workers starting together both start cleanly', async () => {
 
 test('exits with an error if a setting is missing', async () => {
   const worker = startWorker({ DATABASE_URL: '', REDIS_URL: redisUrl });
-  await vi.waitFor(() => expect(worker.output()).toContain('DATABASE_URL'), {
-    timeout: 10_000,
-  });
 
-  expect((await worker.stop('SIGTERM')).code).toBe(1);
+  // No signal: one that arrived early would end it without an exit code.
+  expect(await worker.exitCode()).toBe(1);
+  await vi.waitFor(() => expect(worker.output()).toContain('DATABASE_URL'));
 }, 15_000);
 
 test('with CHECK_CONCURRENCY=0 it only queues jobs', async () => {
@@ -359,3 +375,572 @@ test('a killed and a frozen worker lose no check', async () => {
   ]);
   expect(stopped.map(({ code }) => code)).toEqual([0, 0]);
 }, 120_000);
+
+/** Resolves once this many sessions wait for a lock that another one holds. */
+const waitForBlocked = (count: number) =>
+  vi.waitFor(
+    async () =>
+      expect(
+        await db.$queryRaw`
+          SELECT count(*)::int AS blocked FROM pg_stat_activity
+          WHERE datname = current_database()
+            AND cardinality(pg_blocking_pids(pid)) > 0`,
+      ).toEqual([{ blocked: count }]),
+    { timeout: 20_000, interval: 20 },
+  );
+
+// Also with the real lock times.
+test('killed after saving but before updating the state: another worker opens the incident', async () => {
+  // One monitor that is due in 5 s, and then not again for a day.
+  await db.monitor.deleteMany();
+  const site = await startHttpServer((_request, response) => {
+    response.writeHead(500).end();
+  });
+  ownSites.push(site);
+  const DAY_SECONDS = 86_400;
+  const dueAt = Math.floor(Date.now() / 1000) + 5;
+  const user = await db.user.findFirstOrThrow();
+  const { id: monitorId } = await db.monitor.create({
+    data: {
+      id: (dueAt % DAY_SECONDS) + DAY_SECONDS,
+      userId: user.id,
+      name: 'Example',
+      type: 'http',
+      target: `http://127.0.0.1:${site.port}/`,
+      intervalSeconds: DAY_SECONDS,
+    },
+  });
+  // It has failed once, so the next failure opens an incident.
+  const firstFailure = new Date(Date.now() - 10_000);
+  const before = await db.monitorState.create({
+    data: {
+      monitorId,
+      status: 'suspect',
+      since: firstFailure,
+      reason: 'http_timeout',
+      lastScheduledAt: firstFailure,
+    },
+  });
+  const env = {
+    DATABASE_URL: postgresUrl,
+    REDIS_URL: redisUrl,
+    LOG_CHECKS: '1',
+  };
+
+  // While this lock is held, a result can be saved, but the state can't be
+  // updated. So the worker stops exactly between the two.
+  const locked = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const holder = db.$transaction(
+    async (tx) => {
+      await tx.$queryRaw`
+        SELECT id FROM monitors WHERE id = ${monitorId} FOR NO KEY UPDATE`;
+      locked.resolve();
+      await release.promise;
+    },
+    { timeout: 60_000 },
+  );
+  await locked.promise;
+  const killed = startWorker(env);
+  try {
+    await waitForBlocked(1);
+    await killed.stop('SIGKILL');
+  } finally {
+    release.resolve();
+    await holder;
+  }
+  await waitForBlocked(0);
+
+  // The result is saved. The state and the incident are not.
+  const saved = await db.checkResult.findMany();
+  expect(saved).toMatchObject([{ monitorId, ok: false, statusCode: 500 }]);
+  expect(killed.probed()).toEqual([runId(saved[0]!)]);
+  expect(await db.monitorState.findMany()).toEqual([before]);
+  expect(await db.incident.count()).toBe(0);
+
+  const other = startWorker(env);
+  await vi.waitFor(async () => expect(await db.incident.count()).toBe(1), {
+    timeout: 60_000,
+    interval: 100,
+  });
+
+  expect(await db.incident.findMany()).toMatchObject([
+    {
+      monitorId,
+      openedAt: firstFailure,
+      cause: 'http_timeout',
+      closedAt: null,
+    },
+  ]);
+  expect(await db.monitorState.findMany()).toMatchObject([
+    { status: 'down', lastScheduledAt: saved[0]!.scheduledAt },
+  ]);
+  // It used the saved result: no second probe, and the row is the same.
+  expect(other.probed()).toEqual([]);
+  expect(site.paths).toHaveLength(1);
+  expect(await db.checkResult.findMany()).toEqual(saved);
+  expect(await other.stop('SIGTERM')).toMatchObject({ code: 0 });
+}, 90_000);
+
+test('says at the start if it can not reach the internet', async () => {
+  const worker = startWorker({
+    DATABASE_URL: postgresUrl,
+    REDIS_URL: redisUrl,
+    // Nothing listens on port 1.
+    ONLINE_CHECK_URLS: 'http://127.0.0.1:1/',
+  });
+
+  await vi.waitFor(
+    () =>
+      expect(worker.output()).toContain(
+        'Vitals looks offline: no answer from 127.0.0.1:1.',
+      ),
+    { timeout: 10_000 },
+  );
+  // Checks that get an answer still count.
+  await waitForResults();
+  expect(await worker.stop('SIGTERM')).toMatchObject({ code: 0 });
+}, 30_000);
+
+test('two workers end the incident of a monitor that is paused while they run', async () => {
+  const { id: monitorId } = await db.monitor.findFirstOrThrow();
+  const openedAt = new Date(Date.now() - 60_000);
+  // Only this one is checked, and its site hangs, so no result can change it.
+  await db.monitor.updateMany({
+    where: { id: { not: monitorId } },
+    data: { isActive: false },
+  });
+  siteHangs = true;
+  await db.incident.create({ data: { monitorId, openedAt, cause: 'timeout' } });
+  await db.monitorState.create({
+    data: { monitorId, status: 'down', lastScheduledAt: openedAt },
+  });
+  const env = { DATABASE_URL: postgresUrl, REDIS_URL: redisUrl };
+  const both = [startWorker(env), startWorker(env)];
+  await vi.waitFor(
+    () => {
+      for (const worker of both) {
+        expect(worker.output()).toContain('Worker started.');
+      }
+    },
+    { timeout: 10_000 },
+  );
+
+  await db.monitor.update({
+    where: { id: monitorId },
+    data: { isActive: false },
+  });
+
+  await vi.waitFor(async () => expect(await db.monitorState.count()).toBe(0), {
+    timeout: 15_000,
+    interval: 100,
+  });
+  expect(await db.incident.findMany()).toMatchObject([
+    { monitorId, closeReason: 'paused' },
+  ]);
+  const stopped = await Promise.all(both.map((w) => w.stop('SIGTERM')));
+  expect(stopped.map(({ code }) => code)).toEqual([0, 0]);
+  for (const worker of both) expect(worker.output()).not.toMatch(FAILURE);
+}, 40_000);
+
+test('reports a bot token with a wrong format without showing it', async () => {
+  const worker = startWorker({
+    DATABASE_URL: postgresUrl,
+    REDIS_URL: redisUrl,
+    TELEGRAM_BOT_TOKEN: '123456789:made-up-but-too-short',
+    TELEGRAM_API_URL: 'http://127.0.0.1:1',
+  });
+
+  expect(await worker.exitCode()).toBe(1);
+  await vi.waitFor(() =>
+    expect(worker.output()).toBe(
+      'TELEGRAM_BOT_TOKEN does not have the format of a bot token.\n',
+    ),
+  );
+}, 15_000);
+
+/** Stores a "down" message for an open incident of the first monitor. */
+async function addMessage(): Promise<void> {
+  const { id: monitorId } = await db.monitor.findFirstOrThrow();
+  await db.incident.create({
+    data: {
+      monitorId,
+      openedAt: new Date(),
+      cause: 'tcp_timeout',
+      notifications: {
+        create: { kind: 'down', chatId: '42', text: 'DOWN: x' },
+      },
+    },
+  });
+}
+
+test('killed after Telegram accepted a message, but before that is saved: it is sent twice', async () => {
+  const telegram = await startFakeTelegram();
+  const accept = telegram.answer;
+  const env = {
+    DATABASE_URL: postgresUrl,
+    REDIS_URL: redisUrl,
+    TELEGRAM_BOT_TOKEN: FAKE_TOKEN,
+    TELEGRAM_API_URL: telegram.apiUrl,
+  };
+  const release = Promise.withResolvers<void>();
+  let holder: Promise<void> | undefined;
+  try {
+    await addMessage();
+    // Telegram accepts it, but by then the test holds the message's row. So
+    // the worker knows that it was sent, and can't save it.
+    telegram.answer = (response, request) => {
+      const locked = Promise.withResolvers<void>();
+      holder = db.$transaction(
+        async (tx) => {
+          await tx.$queryRaw`SELECT id FROM notifications FOR UPDATE`;
+          locked.resolve();
+          await release.promise;
+        },
+        { timeout: 30_000 },
+      );
+      void locked.promise.then(() => accept(response, request));
+    };
+    const killed = startWorker(env);
+    await waitForBlocked(1);
+    await killed.stop('SIGKILL');
+    // Postgres doesn't notice that the worker is gone while its update waits
+    // for the lock, and would still run it. So the test ends that session.
+    await db.$queryRaw`
+      SELECT pg_terminate_backend(pid) FROM pg_stat_activity
+      WHERE datname = current_database()
+        AND cardinality(pg_blocking_pids(pid)) > 0`;
+    await waitForBlocked(0);
+    release.resolve();
+    await holder;
+    telegram.answer = accept;
+
+    const [message] = await db.notification.findMany();
+    expect(message).toMatchObject({ attempts: 1, sentAt: null });
+    expect(telegram.requests).toHaveLength(1);
+    // Nobody else takes it for a minute. The test doesn't wait that long.
+    const claimedFor = message!.nextAttemptAt.getTime() - Date.now();
+    expect(claimedFor).toBeGreaterThan(30_000);
+    await db.notification.updateMany({ data: { nextAttemptAt: new Date() } });
+
+    const other = startWorker(env);
+    await vi.waitFor(
+      async () =>
+        expect(await db.notification.findMany()).toMatchObject([
+          { attempts: 2, sentAt: expect.any(Date) as Date },
+        ]),
+      { timeout: 10_000, interval: 50 },
+    );
+    expect(telegram.requests).toHaveLength(2);
+    expect(telegram.requests[1]).toEqual(telegram.requests[0]);
+    expect(killed.output() + other.output()).not.toContain(FAKE_TOKEN);
+    expect(await other.stop('SIGTERM')).toMatchObject({ code: 0 });
+  } finally {
+    release.resolve();
+    telegram.close();
+  }
+}, 40_000);
+
+test('a token that Telegram rejects does not stop checks and incidents', async () => {
+  const telegram = await startFakeTelegram();
+  telegram.answer = reply(401, { ok: false, description: FAKE_TOKEN });
+  try {
+    await db.user.updateMany({ data: { telegramChatId: '42' } });
+    // Every monitor has failed once. The next check says 500.
+    const site = await startHttpServer((_request, response) => {
+      response.writeHead(500).end();
+    });
+    ownSites.push(site);
+    await db.monitor.updateMany({
+      data: { target: `http://127.0.0.1:${site.port}/` },
+    });
+    const since = new Date(Date.now() - 1000);
+    await db.monitorState.createMany({
+      data: (await db.monitor.findMany()).map(({ id }) => ({
+        monitorId: id,
+        status: 'suspect' as const,
+        since,
+        reason: 'http_status',
+        lastScheduledAt: since,
+      })),
+    });
+    const worker = startWorker({
+      DATABASE_URL: postgresUrl,
+      REDIS_URL: redisUrl,
+      TELEGRAM_BOT_TOKEN: FAKE_TOKEN,
+      TELEGRAM_API_URL: telegram.apiUrl,
+    });
+
+    await vi.waitFor(() => expect(telegram.requests).not.toHaveLength(0), {
+      timeout: 15_000,
+    });
+    // It goes on: more results, more incidents, and all their messages wait.
+    const before = await db.incident.count();
+    await waitForResults();
+    await vi.waitFor(async () =>
+      expect(await db.incident.count()).toBeGreaterThan(before),
+    );
+    // Stopped first, because it opens more incidents between two counts.
+    expect(await worker.stop('SIGTERM')).toMatchObject({ code: 0 });
+    const incidents = await db.incident.count();
+    expect(
+      await db.notification.count({ where: { sentAt: null, failedAt: null } }),
+    ).toBe(incidents);
+    expect(await db.notification.count()).toBe(incidents);
+    expect(worker.output()).toContain(
+      "Alerts can't be sent, trying again: Telegram does not know this bot token (HTTP 401)",
+    );
+    expect(worker.output()).not.toContain(FAKE_TOKEN);
+  } finally {
+    telegram.close();
+  }
+}, 40_000);
+
+test('stopping lets a message finish that is being sent', async () => {
+  const telegram = await startFakeTelegram();
+  const accept = telegram.answer;
+  telegram.answer = (response, request) =>
+    setTimeout(() => accept(response, request), 2000);
+  try {
+    await addMessage();
+    const worker = startWorker({
+      DATABASE_URL: postgresUrl,
+      REDIS_URL: redisUrl,
+      TELEGRAM_BOT_TOKEN: FAKE_TOKEN,
+      TELEGRAM_API_URL: telegram.apiUrl,
+    });
+    await vi.waitFor(() => expect(telegram.requests).toHaveLength(1), {
+      timeout: 10_000,
+    });
+
+    const { code, ms } = await worker.stop('SIGTERM');
+
+    expect(code).toBe(0);
+    expect(ms).toBeLessThan(10_000);
+    expect(await db.notification.findMany()).toMatchObject([
+      { attempts: 1, sentAt: expect.any(Date) as Date },
+    ]);
+  } finally {
+    telegram.close();
+  }
+}, 30_000);
+
+test('the worker gives each address of Telegram 2 s to connect', async () => {
+  const telegram = await startFakeTelegram();
+  const preload = new URL('../test/print-connect-time.ts', import.meta.url);
+  try {
+    await addMessage();
+    const worker = startWorker({
+      DATABASE_URL: postgresUrl,
+      REDIS_URL: redisUrl,
+      TELEGRAM_BOT_TOKEN: FAKE_TOKEN,
+      TELEGRAM_API_URL: telegram.apiUrl,
+      NODE_OPTIONS: `--import=${preload.href}`,
+    });
+    await vi.waitFor(() => expect(telegram.requests).toHaveLength(1), {
+      timeout: 10_000,
+    });
+
+    expect(worker.output()).toContain('fetch with 2000 ms per address');
+    expect(await worker.stop('SIGTERM')).toMatchObject({ code: 0 });
+  } finally {
+    telegram.close();
+  }
+}, 20_000);
+
+test('without a bot token it says that alerts are off', async () => {
+  await addMessage();
+  const worker = startWorker({
+    DATABASE_URL: postgresUrl,
+    REDIS_URL: redisUrl,
+  });
+  await waitForResults();
+
+  expect(worker.output()).toContain('so alerts are off.');
+  expect(await db.notification.findMany()).toMatchObject([{ attempts: 0 }]);
+  expect(await worker.stop('SIGTERM')).toMatchObject({ code: 0 });
+}, 20_000);
+
+/** A site that gives these answers in turn, and then the last one again. */
+async function startScriptedSite(answers: number[]) {
+  /** When each request arrived. */
+  const times: number[] = [];
+  const site = await startHttpServer((_request, response) => {
+    times.push(Date.now());
+    response.writeHead(answers[times.length - 1] ?? answers.at(-1)!).end();
+  });
+  ownSites.push(site);
+  return { target: `http://127.0.0.1:${site.port}/`, times };
+}
+
+const utc = (time: Date) =>
+  `${time.toISOString().slice(0, 19).replace('T', ' ')} UTC`;
+
+// The whole path with real times: scheduler, probe, re-check, incident,
+// message. What a site answers depends on how often it was asked, not on the
+// time, so a slow machine sees the same outage, only later.
+test('a blip, an outage, its recovery and a flapping site', async () => {
+  const telegram = await startFakeTelegram();
+  try {
+    await db.monitor.deleteMany();
+    const { id: userId } = await db.user.findFirstOrThrow();
+    await db.user.update({
+      where: { id: userId },
+      data: { telegramChatId: '42' },
+    });
+    const sites = {
+      Blip: await startScriptedSite([500, 200]),
+      Shop: await startScriptedSite([500, 500, 200]),
+      // Down, up for one check, and down again.
+      Flappy: await startScriptedSite([500, 500, 200, 500]),
+    };
+    // All are due in about 5 s, and then every 30 s.
+    const dueAt = (Math.floor(Date.now() / 1000) + 5) % 30;
+    const names = Object.keys(sites) as (keyof typeof sites)[];
+    const ids = { Blip: 0, Shop: 0, Flappy: 0 };
+    for (const [i, name] of names.entries()) {
+      ids[name] = 30 * (i + 1) + dueAt;
+      await db.monitor.create({
+        data: {
+          id: ids[name],
+          userId,
+          name,
+          type: 'http',
+          target: sites[name].target,
+          intervalSeconds: 30,
+        },
+      });
+    }
+    // Flappy had an outage that ended a minute ago.
+    const startedAt = Date.now();
+    const ago = (seconds: number) => new Date(startedAt - seconds * 1000);
+    const { id: earlier } = await db.incident.create({
+      data: {
+        monitorId: ids.Flappy,
+        openedAt: ago(120),
+        closedAt: ago(60),
+        cause: 'http_status',
+        closeReason: 'recovered',
+      },
+    });
+    await db.monitorState.create({
+      data: {
+        monitorId: ids.Flappy,
+        status: 'up',
+        lastScheduledAt: ago(30),
+        lastClosedAt: ago(60),
+      },
+    });
+
+    const worker = startWorker({
+      DATABASE_URL: postgresUrl,
+      REDIS_URL: redisUrl,
+      TELEGRAM_BOT_TOKEN: FAKE_TOKEN,
+      TELEGRAM_API_URL: telegram.apiUrl,
+    });
+
+    const resultsOf = (monitorId: number) =>
+      db.checkResult.findMany({
+        where: { monitorId },
+        orderBy: { scheduledAt: 'asc' },
+      });
+    // Until each site gave all its answers, and the last one was applied. A
+    // message is stored with that, so after it none can be on its way there.
+    await vi.waitFor(
+      async () => {
+        for (const [name, count] of [
+          ['Blip', 3],
+          ['Shop', 4],
+          ['Flappy', 4],
+        ] as const) {
+          const results = await resultsOf(ids[name]);
+          expect(results.length, name).toBeGreaterThanOrEqual(count);
+          expect(
+            await db.monitorState.findUnique({
+              where: { monitorId: ids[name] },
+            }),
+            name,
+          ).toMatchObject({ lastScheduledAt: results.at(-1)!.scheduledAt });
+        }
+        expect(await db.notification.count({ where: { sentAt: null } })).toBe(
+          0,
+        );
+      },
+      { timeout: 180_000, interval: 100 },
+    );
+    expect(await worker.stop('SIGTERM')).toMatchObject({ code: 0 });
+
+    // One incident for each outage, and none for the blip.
+    const incidents = await db.incident.findMany({
+      where: { id: { not: earlier } },
+    });
+    expect(incidents).toHaveLength(2);
+    const shop = incidents.find(({ monitorId }) => monitorId === ids.Shop)!;
+    const flappy = incidents.find(({ monitorId }) => monitorId === ids.Flappy)!;
+    expect(shop).toMatchObject({
+      cause: 'http_status',
+      closeReason: 'recovered',
+    });
+    expect(flappy).toMatchObject({ cause: 'http_status', closedAt: null });
+
+    // It began at the first failure and ended at the first success, not at the
+    // re-checks that confirmed them. Compared with the saved results, and with
+    // what the site saw: a check starts just before its request arrives.
+    const shopResults = await resultsOf(ids.Shop);
+    expect(shopResults.slice(0, 4).map(({ ok }) => ok)).toEqual([
+      false,
+      false,
+      true,
+      true,
+    ]);
+    const closedAt = shop.closedAt!;
+    expect(shop.openedAt).toEqual(shopResults[0]!.startedAt);
+    expect(closedAt).toEqual(shopResults[2]!.startedAt);
+    const [failed, failedAgain, worked] = sites.Shop.times;
+    expect(shop.openedAt.getTime()).toBeGreaterThanOrEqual(startedAt);
+    expect(shop.openedAt.getTime()).toBeLessThanOrEqual(failed!);
+    expect(closedAt.getTime()).toBeGreaterThan(failedAgain!);
+    expect(closedAt.getTime()).toBeLessThanOrEqual(worked!);
+
+    // Exactly these messages, and each one once.
+    const received = telegram.requests.map(({ path, body }) => {
+      expect(path).toBe(`/bot${FAKE_TOKEN}/sendMessage`);
+      const { chat_id, text } = body as { chat_id: string; text: string };
+      expect(chat_id).toBe('42');
+      return text;
+    });
+    const seconds = Math.round(
+      (closedAt.getTime() - shop.openedAt.getTime()) / 1000,
+    );
+    const lasted = [
+      [Math.floor(seconds / 60), 'min'],
+      [seconds % 60, 's'],
+    ]
+      .filter(([count]) => count !== 0)
+      .map((part) => part.join(' '))
+      .join(' ');
+    expect(received.filter((text) => text.includes('Shop'))).toEqual([
+      'DOWN: Shop (127.0.0.1)\n' +
+        'Reason: the site answered with an error\n' +
+        `Since: ${utc(shop.openedAt)}`,
+      'BACK UP: Shop (127.0.0.1)\n' +
+        `The outage lasted ${lasted}.\n` +
+        `From: ${utc(shop.openedAt)}\n` +
+        `To: ${utc(closedAt)}`,
+    ]);
+    expect(received.filter((text) => text.includes('Flappy'))).toEqual([
+      'DOWN AGAIN: Flappy (127.0.0.1)\n' +
+        'Reason: the site answered with an error\n' +
+        `Since: ${utc(flappy.openedAt)}\n` +
+        'It keeps going up and down. The next message comes once it has ' +
+        'stayed up for 10 minutes.',
+    ]);
+    expect(received).toHaveLength(3);
+
+    expect(worker.output()).not.toContain(FAKE_TOKEN);
+    expect(worker.output()).not.toContain(FAKE_TOKEN.split(':')[1]);
+    expect(worker.output()).not.toMatch(FAILURE);
+  } finally {
+    telegram.close();
+  }
+}, 200_000);

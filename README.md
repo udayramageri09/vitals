@@ -2,9 +2,10 @@
 
 Real-time, latency-aware uptime monitoring with public status pages.
 
-**Status: early development.** Vitals checks sites on a schedule and saves the
-results. There is no API, dashboard or alert yet, so monitors have to be added
-directly in the database.
+**Status: early development.** Vitals checks sites on a schedule, saves the
+results and sends a Telegram message when a site goes down or comes back. There
+is no API or dashboard yet, so users and monitors have to be added directly in
+the database.
 
 ## What you need
 
@@ -26,7 +27,8 @@ npm run db:migrate           # creates the tables and the first partitions
 
 If you cloned the repo earlier, run `npm ci` again and copy any new lines
 from `.env.example` into your `.env`. The tests need `TEST_DATABASE_URL` and
-`TEST_REDIS_URL`, and the worker needs `REDIS_URL`.
+`TEST_REDIS_URL`, and the worker needs `REDIS_URL`. For alerts, see
+[Set up Telegram](#set-up-telegram).
 
 Postgres is on port **5434** instead of the usual 5432, so it doesn't
 clash with a Postgres already installed on your machine. Redis is on its
@@ -142,12 +144,16 @@ them afterwards.
 it several times to share the work. For each job, the worker:
 
 1. reads the monitor again, and skips the check if it was paused or deleted, or
-   if this run already has a result
+   if this run already has a result, or if it is a re-check that is no longer
+   needed
 2. takes one of the 5 slots of the site's host, which all workers share; if none
    is free, the job goes back to the queue for 1 to 2 seconds
 3. runs the probe once; a site that is down is a result too
-4. saves one row, with the time the check was scheduled for
-5. publishes that row as JSON on the Redis channel `vitals:results`
+4. if there was no HTTP answer, tests whether Vitals itself is online; if it
+   isn't, nothing is saved and the job is tried again
+5. saves one row, with the time the check was scheduled for
+6. publishes that row as JSON on the Redis channel `vitals:results`
+7. updates the monitor's alert state; see [Alerts](#alerts)
 
 **If a worker dies,** BullMQ gives its jobs to another worker once their locks
 run out. A check that was cut off then starts again, so after a crash a check can
@@ -169,7 +175,8 @@ Two optional settings in `.env`:
 - **Skipped runs leave gaps.** A run gets no row if its monitor is still busy
   with an earlier one, if it is queued more than 5 seconds late, or if it is
   checked too late: after one interval, but at least 2 minutes. The log counts
-  these runs once a minute.
+  these runs once a minute. Checks made while Vitals is offline have no row
+  either.
 - **A result is lost if Postgres is down for too long.** The worker tries to save
   it for 30 seconds, then gives up and logs an error.
 - **A result may not be published.** If Redis doesn't answer, the row is saved
@@ -205,6 +212,9 @@ check began. This is a different measurement from "scheduled to queued" above.
 | ----- | ------ | ------ |
 | 51 ms | 109 ms | 723 ms |
 
+This was measured before alerts existed. For a run with alerts, see
+[Alerts](#measured-with-alerts).
+
 **Killed workers:** one of the 4 workers was killed with `SIGKILL` while it had
 checks running, three times in one run.
 
@@ -231,6 +241,122 @@ npm run bench:kill                    # about 3 minutes
 
 They use the same separate databases as the scheduler benchmarks, and clear them
 afterwards.
+
+## Alerts
+
+Vitals sends one Telegram message when a site goes down and one when it is back.
+Without a bot token, checks and incidents work as usual, but no messages are
+stored or sent.
+
+### Set up Telegram
+
+1. Create a bot with [@BotFather](https://t.me/BotFather) and put its token in
+   `.env` as `TELEGRAM_BOT_TOKEN`. Keep it secret. Restart the worker.
+2. Add a user and a monitor, if you have none. Replace the name, the GitHub ID
+   (the `id` at `https://api.github.com/users/<login>`) and the target:
+
+   ```bash
+   docker compose exec -T postgres sh -c 'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB"' <<'SQL'
+   WITH new_user AS (
+     INSERT INTO users (github_id, login) VALUES (12345, 'your-login') RETURNING id
+   )
+   INSERT INTO monitors (user_id, name, type, target)
+   SELECT id, 'My site', 'http', 'https://example.com' FROM new_user;
+   SQL
+   ```
+
+3. Link a chat to the user. Open the printed link and press Start:
+
+   ```bash
+   npm run telegram:link -- your-login
+   ```
+
+The link works once, for 5 minutes, and only in a private chat. Whoever opens it
+gets that user's alerts. Running the command again replaces the chat.
+
+| Setting              | Default                     | Meaning                                                      |
+| -------------------- | --------------------------- | ------------------------------------------------------------ |
+| `TELEGRAM_BOT_TOKEN` | none                        | Alerts are off without it                                    |
+| `TELEGRAM_API_URL`   | `https://api.telegram.org`  | Another Telegram server, such as a fake one                  |
+| `ONLINE_CHECK_URLS`  | one Google, one Cloudflare  | Sites asked for an answer to see if Vitals itself is online  |
+
+### When a message is sent
+
+- **Down:** after two failures in a row, at most 2 minutes apart. After the first
+  one, the site is checked again 5 seconds later. One failure alone sends nothing.
+- **Back up:** after two successes in a row, also about 5 seconds apart.
+- **Flapping:** if a site goes down again within 30 minutes of its last recovery,
+  the message says "DOWN AGAIN". "BACK UP" then comes only after 10 minutes
+  without a failure.
+- **Vitals offline:** if a check gets no HTTP answer, the worker asks the sites in
+  `ONLINE_CHECK_URLS`. If neither answers, the check doesn't count and is tried
+  again.
+- **Paused:** within about 10 seconds the incident is closed and its unsent
+  messages are cancelled. There is no "back up" message.
+
+An incident begins at the first failure and ends at the first success, not when
+they were confirmed.
+
+### How long it takes
+
+The worst case, if a site fails just after a good check, is **calculated, not
+measured**: interval + time to fail + the re-check (5 seconds plus the time to fail,
+at most one interval) + about 2 seconds for the rest.
+
+| With a 30-second interval         | Calculation      | About |
+| --------------------------------- | ---------------- | ----- |
+| The site refuses, or answers 500  | 30 + 0 + 5 + 2   | 37 s  |
+| It never answers, 10 s timeout    | 30 + 10 + 15 + 2 | 57 s  |
+
+A stopped worker, a full host, or trouble with Postgres, Redis or Telegram adds
+more.
+
+### Known limits
+
+- **A message can arrive twice.** If Telegram accepted it but the worker died or
+  lost the reply before saving that, it is sent again. The other choice would be to
+  lose messages.
+- **A message can be late.** While Telegram can't be reached, it is tried again
+  after 5, 10, 20 seconds and so on, up to every 5 minutes. So a waiting message can
+  arrive up to about 5 minutes after Telegram is back, and later ones for the same
+  chat wait behind it. After 24 hours it is given up.
+- **A message that is already on its way can still arrive** after you pause its
+  monitor.
+- **A site that keeps coming back for just over 10 minutes** still sends two
+  messages each time.
+- **If a network blocks both sites in `ONLINE_CHECK_URLS`,** outages without an HTTP
+  answer are never reported. The worker logs an error when it starts.
+- **A partial fault in Vitals's own network** can still look like an outage.
+- **Each worker sends one message at a time,** so a very large outage takes longer.
+- **One chat per user, and only Telegram.** There are no alerts for slow sites or for
+  certificates that expire soon.
+
+### Tested by hand
+
+One outage and recovery with a real Telegram bot, on one laptop. Turning off the
+network while real sites are monitored has not been tried by hand; tests cover it
+with local servers.
+
+### Measured with alerts
+
+**Scheduled to started, with the alert engine on:** one run of 10 minutes on 27
+December 2026, with the same 10,000 monitors, 60-second interval and 4 workers as
+under [Check workers](#check-workers).
+
+| Run                          | p50   | p99    | Max    |
+| ---------------------------- | ----- | ------ | ------ |
+| Before alerts, 1 hour        | 51 ms | 109 ms | 723 ms |
+| With alerts, 10 minutes      | 46 ms | 247 ms | 380 ms |
+
+The p99 was higher with alerts. The likely cause is the extra database transaction
+after each check, but that isn't proven, and the runs had different lengths. All
+100,000 checks due were saved, with no duplicates. Re-checks are left out of these
+times.
+
+No chat was linked, so **no messages were stored or sent** in this run, and it says
+nothing about how fast alerts arrive. Conditions: the same laptop and local fake
+sites as before, Intel Core Ultra 5 125H, 7.5 GB of memory for WSL2, Node 26.15.1,
+Redis 8.12.2 in Docker, plugged in, with Docker and VS Code running.
 
 ## Probe
 
@@ -278,14 +404,14 @@ docker compose down -v  # also deletes the database, for good
 
 ## What's in the repo
 
-`apps/api`, `apps/web` and `packages/alerts` are still placeholders:
+`apps/api` and `apps/web` are still placeholders:
 
 | Folder            | Purpose                                                             |
 | ----------------- | ------------------------------------------------------------------- |
 | `apps/api`        | Planned: REST API, sign-in and live updates                         |
-| `apps/worker`     | Schedules the checks, runs them, and saves and publishes results    |
+| `apps/worker`     | Schedules and runs the checks, saves results and sends alerts       |
 | `apps/web`        | Planned: dashboard and public status pages                          |
 | `packages/probe`  | Checks one site and times each stage (DNS, TCP, TLS, HTTP)          |
-| `packages/alerts` | Planned: decides when a site is down and when to alert              |
+| `packages/alerts` | Decides when a site is down and when to alert, and writes the text  |
 | `packages/db`     | Database schema, migrations, client and partition job               |
 | `benchmarks`      | Partition, scheduler and worker benchmarks, and their results       |

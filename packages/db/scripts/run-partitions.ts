@@ -1,5 +1,5 @@
 import { maintainPartitions } from '../src/index.ts';
-import { databaseLabel } from './database-label.ts';
+import { databaseLabel } from '../src/database-label.ts';
 
 const url = process.env.DATABASE_URL;
 try {

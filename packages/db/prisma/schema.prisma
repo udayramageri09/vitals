@@ -17,6 +17,14 @@ datasource db {
 //   incidents_closed_after_opened_check  closed_at is not before opened_at
 //   incidents_one_open_key               partial unique index: one open
 //                                        incident per monitor
+//   incidents_close_reason_check         only a closed incident has a reason
+//   users_telegram_chat_id_check         a whole number, may be negative
+//   monitor_states_since_check           since is set only while suspect or
+//                                        recovering
+//   monitor_states_reason_check          reason is set only while suspect
+//   notifications_one_end_check          not both sent and failed
+//   notifications_waiting_idx            partial index: messages that are
+//                                        not sent and not given up
 //   check_results_failure_reason_check   failure_reason is null only when ok
 //   check_results PARTITION BY RANGE     one partition per UTC day; the
 //                                        partitions are not in migrations
@@ -30,12 +38,39 @@ enum MonitorType {
   @@map("monitor_type")
 }
 
+// The same names as Status in packages/alerts.
+enum MonitorStatus {
+  up
+  suspect
+  down
+  recovering
+
+  @@map("monitor_status")
+}
+
+enum CloseReason {
+  recovered
+  // The monitor was paused, so nobody knows if the site came back.
+  paused
+
+  @@map("close_reason")
+}
+
+enum NotificationKind {
+  down
+  up
+
+  @@map("notification_kind")
+}
+
 model User {
-  id        Int      @id @default(autoincrement())
+  id             Int      @id @default(autoincrement())
   // The identity to match on at sign-in: a GitHub login can be renamed.
-  githubId  BigInt   @unique @map("github_id")
-  login     String
-  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+  githubId       BigInt   @unique @map("github_id")
+  login          String
+  // Null means no alerts. Text, because JSON can't hold a BigInt.
+  telegramChatId String?  @map("telegram_chat_id")
+  createdAt      DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
 
   monitors Monitor[]
 
@@ -56,29 +91,80 @@ model Monitor {
   isActive        Boolean     @default(true) @map("is_active")
   createdAt       DateTime    @default(now()) @map("created_at") @db.Timestamptz(3)
 
-  user      User       @relation(fields: [userId], references: [id], onDelete: Cascade)
+  user      User          @relation(fields: [userId], references: [id], onDelete: Cascade)
   results   CheckResult[]
   incidents Incident[]
+  state     MonitorState?
 
   @@index([userId])
   @@map("monitors")
 }
 
-model Incident {
-  id        Int       @id @default(autoincrement())
-  monitorId Int       @map("monitor_id")
-  // No default on purpose: this is the time of the first failure, not the
-  // time the row is written.
-  openedAt  DateTime  @map("opened_at") @db.Timestamptz(3)
-  // Null while the incident is still open.
-  closedAt  DateTime? @map("closed_at") @db.Timestamptz(3)
-  // The first failure reason, kept because check results are deleted later.
-  cause     String
+// What the alert engine remembers about a monitor. There is no row until its
+// first result is applied, and none while it is paused.
+model MonitorState {
+  monitorId       Int           @id @map("monitor_id")
+  status          MonitorStatus
+  // Start of the first failure (suspect) or first success (recovering).
+  since           DateTime?     @db.Timestamptz(3)
+  // The reason of that first failure.
+  reason          String?
+  // The newest result that was applied. Older ones change nothing.
+  lastScheduledAt DateTime      @map("last_scheduled_at") @db.Timestamptz(3)
+  lastClosedAt    DateTime?     @map("last_closed_at") @db.Timestamptz(3)
+  // True if the current outage began soon after the last one.
+  flapping        Boolean       @default(false)
 
   monitor Monitor @relation(fields: [monitorId], references: [id], onDelete: Cascade)
 
+  @@map("monitor_states")
+}
+
+model Incident {
+  id          Int          @id @default(autoincrement())
+  monitorId   Int          @map("monitor_id")
+  // No default on purpose: this is the time of the first failure, not the
+  // time the row is written.
+  openedAt    DateTime     @map("opened_at") @db.Timestamptz(3)
+  // Null while the incident is still open.
+  closedAt    DateTime?    @map("closed_at") @db.Timestamptz(3)
+  // The first failure reason, kept because check results are deleted later.
+  cause       String
+  // Null while open, and for incidents closed before this column existed.
+  closeReason CloseReason? @map("close_reason")
+
+  monitor       Monitor        @relation(fields: [monitorId], references: [id], onDelete: Cascade)
+  notifications Notification[]
+
   @@index([monitorId, openedAt])
   @@map("incidents")
+}
+
+// Messages to send. A row is written together with the change it is about, so
+// a crash can't lose it. It waits until sentAt or failedAt is set.
+model Notification {
+  id            Int              @id @default(autoincrement())
+  incidentId    Int              @map("incident_id")
+  kind          NotificationKind
+  // The user's chat at that time.
+  chatId        String           @map("chat_id")
+  // Written with the change, so a late message still describes that change.
+  text          String
+  createdAt     DateTime         @default(now()) @map("created_at") @db.Timestamptz(3)
+  // While a worker sends it, this is when others may try it again.
+  nextAttemptAt DateTime         @default(now()) @map("next_attempt_at") @db.Timestamptz(3)
+  attempts      Int              @default(0)
+  sentAt        DateTime?        @map("sent_at") @db.Timestamptz(3)
+  // When it was given up.
+  failedAt      DateTime?        @map("failed_at") @db.Timestamptz(3)
+  // Must never hold the bot token.
+  lastError     String?          @map("last_error")
+
+  incident Incident @relation(fields: [incidentId], references: [id], onDelete: Cascade)
+
+  // One message per change.
+  @@unique([incidentId, kind])
+  @@map("notifications")
 }
 
 model CheckResult {
@@ -99,6 +185,9 @@ model CheckResult {
   ttfbMs        Int?      @map("ttfb_ms")
   statusCode    Int?      @map("status_code") @db.SmallInt
   certExpiresAt DateTime? @map("cert_expires_at") @db.Timestamptz(3)
+  // An extra check after a change. Uptime must not count it, or outages would
+  // weigh too much.
+  isRecheck     Boolean   @default(false) @map("is_recheck")
 
   monitor Monitor @relation(fields: [monitorId], references: [id], onDelete: Cascade)
 

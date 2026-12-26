@@ -12,6 +12,7 @@
   },
   "scripts": {
     "start": "node --env-file=../../.env src/index.ts",
+    "telegram:link": "node --env-file=../../.env scripts/link-telegram.ts",
     "typecheck": "tsc"
   }
 }
