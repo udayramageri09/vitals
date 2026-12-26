@@ -15,6 +15,11 @@ import { TimeLimitError } from './time-limit.ts';
 const SUMMARY_MS = 60_000;
 /** While Postgres or Redis doesn't answer. */
 const OUTAGE_RETRY_MS = 5000;
+/**
+ * How many times a job may lose its worker. The default of 1 fails it for good
+ * the second time. Checks that get too late are still dropped as "too old".
+ */
+const MAX_STALLED = 3;
 /** Why a check is stopped when the worker shuts down. */
 const GIVE_BACK = new Error('The worker is stopping.');
 
@@ -81,6 +86,7 @@ export function startCheckWorker(options: CheckWorkerOptions): CheckWorker {
     concurrency,
     lockDuration: lockMs,
     stalledInterval: stalledMs,
+    maxStalledCount: MAX_STALLED,
     // As in createCheckQueue(): a failed check would break it for good.
     skipVersionCheck: true,
   });

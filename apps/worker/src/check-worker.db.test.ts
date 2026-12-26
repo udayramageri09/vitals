@@ -199,6 +199,25 @@ test("a killed worker's job is finished by another worker", async () => {
   await vi.waitFor(() => expect(published).toEqual([runId(run)]));
 });
 
+test('a job survives two workers dying, one after the other', async () => {
+  const run = await addMonitor();
+  await addJobs(queue, [run]);
+  for (let i = 0; i < 2; i++) {
+    const dying = startWorker({ changes: { probe: never } });
+    await vi.waitFor(() => expect(dying.probed).toEqual([runId(run)]), {
+      timeout: 5000,
+    });
+    await dying.kill();
+  }
+
+  const last = startWorker();
+  await waitForState(run, 'completed');
+
+  expect(last.probed).toEqual([runId(run)]);
+  expect(await rows()).toMatchObject([run]);
+  expect(await rows()).toHaveLength(1);
+}, 20_000);
+
 test('killed after saving: published by another worker, not probed again', async () => {
   const run = await addMonitor();
   await addJobs(queue, [run]);
