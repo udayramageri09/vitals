@@ -17,6 +17,8 @@ export type TelegramProblem =
   | 'bad_token'
   /** Too many messages. Wait for `waitMs`. */
   | 'limited'
+  /** Something else already reads the messages sent to this bot. */
+  | 'conflict'
   /**
    * No clear answer, so try again. The message may have arrived, and then it
    * arrives twice.
@@ -40,9 +42,24 @@ export class TelegramError extends Error {
   }
 }
 
+/** A message that somebody sent to the bot. */
+export interface Update {
+  id: number;
+  /** Null if it has no text, or is something else than a message. */
+  message: { chatId: string; isPrivate: boolean; text: string } | null;
+}
+
 export interface Telegram {
   /** Resolves once Telegram has accepted it. Else throws a TelegramError. */
   sendMessage(chatId: string, text: string): Promise<void>;
+  /** The name of the bot, as in t.me/<name>. */
+  getBotName(): Promise<string>;
+  /**
+   * The messages sent to the bot, from this update ID on. If there are none, it
+   * waits for one, but not longer than `waitMs`. Telegram then forgets every
+   * update before `fromId`.
+   */
+  getUpdates(fromId: number, waitMs: number): Promise<Update[]>;
 }
 
 export function createTelegram(
@@ -58,11 +75,39 @@ export function createTelegram(
         link_preview_options: { is_disabled: true },
       });
     },
+
+    async getBotName() {
+      const bot = await call('getMe', {});
+      const name = isObject(bot) ? bot.username : undefined;
+      if (typeof name !== 'string' || !/^\w{1,64}$/.test(name)) {
+        throw brokenReply();
+      }
+      return name;
+    },
+
+    async getUpdates(fromId, waitMs) {
+      const updates = await call(
+        'getUpdates',
+        {
+          offset: fromId,
+          timeout: Math.max(1, Math.floor(waitMs / 1000)),
+          allowed_updates: ['message'],
+        },
+        waitMs + limitMs,
+      );
+      if (!Array.isArray(updates)) throw brokenReply();
+      return updates.map(readUpdate);
+    },
   };
 
-  async function call(method: string, parameters: object): Promise<void> {
+  /** Returns the "result" of the reply. */
+  async function call(
+    method: string,
+    parameters: object,
+    limit = limitMs,
+  ): Promise<unknown> {
     // One signal for the headers and the body.
-    const signal = AbortSignal.timeout(limitMs);
+    const signal = AbortSignal.timeout(limit);
     let response: Response;
     try {
       response = await fetch(`${apiUrl}/bot${token}/${method}`, {
@@ -74,17 +119,14 @@ export function createTelegram(
         signal,
       });
     } catch (error) {
-      throw new TelegramError('unknown', describeFailure(error, limitMs));
+      throw new TelegramError('unknown', describeFailure(error, limit));
     }
 
     const { status } = response;
     if (status === 200) {
       const body = await readJson(response);
-      if (isObject(body) && body.ok === true) return;
-      throw new TelegramError(
-        'unknown',
-        'Telegram answered HTTP 200, but the reply was broken or incomplete',
-      );
+      if (isObject(body) && body.ok === true) return body.result;
+      throw brokenReply();
     }
     if (status === 429) {
       const seconds = waitSeconds(await readJson(response));
@@ -110,8 +152,40 @@ export function createTelegram(
         `Telegram does not know this bot token (HTTP ${status})`,
       );
     }
+    if (status === 409) {
+      throw new TelegramError(
+        'conflict',
+        'something else reads the messages of this bot: a webhook, or a ' +
+          'second copy of this program (HTTP 409)',
+      );
+    }
     throw new TelegramError('unknown', `Telegram answered HTTP ${status}`);
   }
+}
+
+function brokenReply(): TelegramError {
+  return new TelegramError(
+    'unknown',
+    'Telegram answered HTTP 200, but the reply was broken or incomplete',
+  );
+}
+
+function readUpdate(update: unknown): Update {
+  // Without the ID, the same update would come again and again.
+  if (!isObject(update) || !Number.isSafeInteger(update.update_id)) {
+    throw brokenReply();
+  }
+  const id = update.update_id as number;
+  const { message } = update;
+  if (!isObject(message) || !isObject(message.chat)) {
+    return { id, message: null };
+  }
+  const { text, chat } = message;
+  if (typeof text !== 'string' || !Number.isSafeInteger(chat.id)) {
+    return { id, message: null };
+  }
+  const isPrivate = chat.type === 'private';
+  return { id, message: { chatId: String(chat.id), isPrivate, text } };
 }
 
 /** Undefined if the body is not JSON, or did not arrive in time. */

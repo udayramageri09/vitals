@@ -60,7 +60,7 @@ test.each([
   [403, 'refused'],
   [401, 'bad_token'],
   [404, 'bad_token'],
-  [409, 'unknown'],
+  [409, 'conflict'],
   [500, 'unknown'],
   [502, 'unknown'],
 ] as const)('HTTP %i means: %s', async (status, problem) => {
@@ -278,6 +278,60 @@ test.each(failures)('the token is nowhere after %s', async (_name, fail) => {
   for (const part of [FAKE_TOKEN, secret, encodeURIComponent(FAKE_TOKEN)]) {
     expect(everything.includes(part)).toBe(false);
   }
+});
+
+test('reads the name of the bot', async () => {
+  telegram.answer = reply(200, { ok: true, result: { username: 'my_bot' } });
+
+  expect(await client().getBotName()).toBe('my_bot');
+  expect(telegram.requests).toMatchObject([
+    { path: `/bot${FAKE_TOKEN}/getMe`, body: {} },
+  ]);
+});
+
+test('reads updates, and keeps the ID of those it can not use', async () => {
+  const chat = { id: 42, type: 'private' };
+  telegram.answer = reply(200, {
+    ok: true,
+    result: [
+      { update_id: 7, message: { chat, text: 'hello' } },
+      { update_id: 8, message: { chat: { id: -9, type: 'group' }, text: 'x' } },
+      { update_id: 9, message: { chat, photo: [] } },
+      { update_id: 10, something_new: {} },
+    ],
+  });
+
+  expect(await client().getUpdates(7, 25_000)).toEqual([
+    { id: 7, message: { chatId: '42', isPrivate: true, text: 'hello' } },
+    { id: 8, message: { chatId: '-9', isPrivate: false, text: 'x' } },
+    { id: 9, message: null },
+    { id: 10, message: null },
+  ]);
+  expect(telegram.requests[0]!.body).toEqual({
+    offset: 7,
+    timeout: 25,
+    allowed_updates: ['message'],
+  });
+});
+
+test.each([undefined, null, {}, 'x', [{}], [null], [{ update_id: '7' }]])(
+  'a broken result (%j) is an error',
+  async (result) => {
+    telegram.answer = reply(200, { ok: true, result });
+
+    for (const call of [client().getBotName(), client().getUpdates(0, 1000)]) {
+      await expect(call).rejects.toMatchObject({ problem: 'unknown' });
+    }
+  },
+);
+
+test('waiting for updates has a longer limit', async () => {
+  const timeout = vi.spyOn(AbortSignal, 'timeout');
+  telegram.answer = reply(200, { ok: true, result: [] });
+
+  await client().getUpdates(0, 25_000);
+
+  expect(timeout.mock.calls).toEqual([[30_000]]);
 });
 
 test('the client does not show the token either', () => {

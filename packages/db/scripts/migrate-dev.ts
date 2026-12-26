@@ -1,6 +1,6 @@
 import { spawnSync } from 'node:child_process';
 import { maintainPartitions } from '../src/index.ts';
-import { databaseLabel } from './database-label.ts';
+import { databaseLabel } from '../src/database-label.ts';
 
 const url = process.env.DATABASE_URL;
 const args = process.argv.slice(2);

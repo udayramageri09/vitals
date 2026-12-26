@@ -44,6 +44,7 @@ test('every test and benchmark starts its workers with that check', () => {
 
   expect(starters.map(({ name }) => name).sort()).toEqual([
     'apps/worker/src/index.db.test.ts',
+    'apps/worker/src/telegram-link.db.test.ts',
     'benchmarks/checks.ts',
     'benchmarks/scheduler.ts',
   ]);

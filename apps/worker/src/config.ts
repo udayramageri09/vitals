@@ -37,7 +37,8 @@ export function readConfig(env: NodeJS.ProcessEnv): Config {
   };
 }
 
-function readTelegram(
+/** Null without a token. */
+export function readTelegram(
   token: string | undefined,
   url: string | undefined,
 ): TelegramSettings | null {
