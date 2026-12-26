@@ -680,17 +680,17 @@ test('a token that Telegram rejects does not stop checks and incidents', async (
     await vi.waitFor(async () =>
       expect(await db.incident.count()).toBeGreaterThan(before),
     );
-    expect(await db.notification.count({ where: { sentAt: null } })).toBe(
-      await db.incident.count(),
-    );
-    expect(await db.notification.count({ where: { failedAt: null } })).toBe(
-      await db.incident.count(),
-    );
+    // Stopped first, because it opens more incidents between two counts.
+    expect(await worker.stop('SIGTERM')).toMatchObject({ code: 0 });
+    const incidents = await db.incident.count();
+    expect(
+      await db.notification.count({ where: { sentAt: null, failedAt: null } }),
+    ).toBe(incidents);
+    expect(await db.notification.count()).toBe(incidents);
     expect(worker.output()).toContain(
       "Alerts can't be sent, trying again: Telegram does not know this bot token (HTTP 401)",
     );
     expect(worker.output()).not.toContain(FAKE_TOKEN);
-    expect(await worker.stop('SIGTERM')).toMatchObject({ code: 0 });
   } finally {
     telegram.close();
   }
@@ -760,3 +760,187 @@ test('without a bot token it says that alerts are off', async () => {
   expect(await db.notification.findMany()).toMatchObject([{ attempts: 0 }]);
   expect(await worker.stop('SIGTERM')).toMatchObject({ code: 0 });
 }, 20_000);
+
+/** A site that gives these answers in turn, and then the last one again. */
+async function startScriptedSite(answers: number[]) {
+  /** When each request arrived. */
+  const times: number[] = [];
+  const site = await startHttpServer((_request, response) => {
+    times.push(Date.now());
+    response.writeHead(answers[times.length - 1] ?? answers.at(-1)!).end();
+  });
+  ownSites.push(site);
+  return { target: `http://127.0.0.1:${site.port}/`, times };
+}
+
+const utc = (time: Date) =>
+  `${time.toISOString().slice(0, 19).replace('T', ' ')} UTC`;
+
+// The whole path with real times: scheduler, probe, re-check, incident,
+// message. What a site answers depends on how often it was asked, not on the
+// time, so a slow machine sees the same outage, only later.
+test('a blip, an outage, its recovery and a flapping site', async () => {
+  const telegram = await startFakeTelegram();
+  try {
+    await db.monitor.deleteMany();
+    const { id: userId } = await db.user.findFirstOrThrow();
+    await db.user.update({
+      where: { id: userId },
+      data: { telegramChatId: '42' },
+    });
+    const sites = {
+      Blip: await startScriptedSite([500, 200]),
+      Shop: await startScriptedSite([500, 500, 200]),
+      // Down, up for one check, and down again.
+      Flappy: await startScriptedSite([500, 500, 200, 500]),
+    };
+    // All are due in about 5 s, and then every 30 s.
+    const dueAt = (Math.floor(Date.now() / 1000) + 5) % 30;
+    const names = Object.keys(sites) as (keyof typeof sites)[];
+    const ids = { Blip: 0, Shop: 0, Flappy: 0 };
+    for (const [i, name] of names.entries()) {
+      ids[name] = 30 * (i + 1) + dueAt;
+      await db.monitor.create({
+        data: {
+          id: ids[name],
+          userId,
+          name,
+          type: 'http',
+          target: sites[name].target,
+          intervalSeconds: 30,
+        },
+      });
+    }
+    // Flappy had an outage that ended a minute ago.
+    const startedAt = Date.now();
+    const ago = (seconds: number) => new Date(startedAt - seconds * 1000);
+    const { id: earlier } = await db.incident.create({
+      data: {
+        monitorId: ids.Flappy,
+        openedAt: ago(120),
+        closedAt: ago(60),
+        cause: 'http_status',
+        closeReason: 'recovered',
+      },
+    });
+    await db.monitorState.create({
+      data: {
+        monitorId: ids.Flappy,
+        status: 'up',
+        lastScheduledAt: ago(30),
+        lastClosedAt: ago(60),
+      },
+    });
+
+    const worker = startWorker({
+      DATABASE_URL: postgresUrl,
+      REDIS_URL: redisUrl,
+      TELEGRAM_BOT_TOKEN: FAKE_TOKEN,
+      TELEGRAM_API_URL: telegram.apiUrl,
+    });
+
+    const resultsOf = (monitorId: number) =>
+      db.checkResult.findMany({
+        where: { monitorId },
+        orderBy: { scheduledAt: 'asc' },
+      });
+    // Until each site gave all its answers, and the last one was applied. A
+    // message is stored with that, so after it none can be on its way there.
+    await vi.waitFor(
+      async () => {
+        for (const [name, count] of [
+          ['Blip', 3],
+          ['Shop', 4],
+          ['Flappy', 4],
+        ] as const) {
+          const results = await resultsOf(ids[name]);
+          expect(results.length, name).toBeGreaterThanOrEqual(count);
+          expect(
+            await db.monitorState.findUnique({
+              where: { monitorId: ids[name] },
+            }),
+            name,
+          ).toMatchObject({ lastScheduledAt: results.at(-1)!.scheduledAt });
+        }
+        expect(await db.notification.count({ where: { sentAt: null } })).toBe(
+          0,
+        );
+      },
+      { timeout: 180_000, interval: 100 },
+    );
+    expect(await worker.stop('SIGTERM')).toMatchObject({ code: 0 });
+
+    // One incident for each outage, and none for the blip.
+    const incidents = await db.incident.findMany({
+      where: { id: { not: earlier } },
+    });
+    expect(incidents).toHaveLength(2);
+    const shop = incidents.find(({ monitorId }) => monitorId === ids.Shop)!;
+    const flappy = incidents.find(({ monitorId }) => monitorId === ids.Flappy)!;
+    expect(shop).toMatchObject({
+      cause: 'http_status',
+      closeReason: 'recovered',
+    });
+    expect(flappy).toMatchObject({ cause: 'http_status', closedAt: null });
+
+    // It began at the first failure and ended at the first success, not at the
+    // re-checks that confirmed them. Compared with the saved results, and with
+    // what the site saw: a check starts just before its request arrives.
+    const shopResults = await resultsOf(ids.Shop);
+    expect(shopResults.slice(0, 4).map(({ ok }) => ok)).toEqual([
+      false,
+      false,
+      true,
+      true,
+    ]);
+    const closedAt = shop.closedAt!;
+    expect(shop.openedAt).toEqual(shopResults[0]!.startedAt);
+    expect(closedAt).toEqual(shopResults[2]!.startedAt);
+    const [failed, failedAgain, worked] = sites.Shop.times;
+    expect(shop.openedAt.getTime()).toBeGreaterThanOrEqual(startedAt);
+    expect(shop.openedAt.getTime()).toBeLessThanOrEqual(failed!);
+    expect(closedAt.getTime()).toBeGreaterThan(failedAgain!);
+    expect(closedAt.getTime()).toBeLessThanOrEqual(worked!);
+
+    // Exactly these messages, and each one once.
+    const received = telegram.requests.map(({ path, body }) => {
+      expect(path).toBe(`/bot${FAKE_TOKEN}/sendMessage`);
+      const { chat_id, text } = body as { chat_id: string; text: string };
+      expect(chat_id).toBe('42');
+      return text;
+    });
+    const seconds = Math.round(
+      (closedAt.getTime() - shop.openedAt.getTime()) / 1000,
+    );
+    const lasted = [
+      [Math.floor(seconds / 60), 'min'],
+      [seconds % 60, 's'],
+    ]
+      .filter(([count]) => count !== 0)
+      .map((part) => part.join(' '))
+      .join(' ');
+    expect(received.filter((text) => text.includes('Shop'))).toEqual([
+      'DOWN: Shop (127.0.0.1)\n' +
+        'Reason: the site answered with an error\n' +
+        `Since: ${utc(shop.openedAt)}`,
+      'BACK UP: Shop (127.0.0.1)\n' +
+        `The outage lasted ${lasted}.\n` +
+        `From: ${utc(shop.openedAt)}\n` +
+        `To: ${utc(closedAt)}`,
+    ]);
+    expect(received.filter((text) => text.includes('Flappy'))).toEqual([
+      'DOWN AGAIN: Flappy (127.0.0.1)\n' +
+        'Reason: the site answered with an error\n' +
+        `Since: ${utc(flappy.openedAt)}\n` +
+        'It keeps going up and down. The next message comes once it has ' +
+        'stayed up for 10 minutes.',
+    ]);
+    expect(received).toHaveLength(3);
+
+    expect(worker.output()).not.toContain(FAKE_TOKEN);
+    expect(worker.output()).not.toContain(FAKE_TOKEN.split(':')[1]);
+    expect(worker.output()).not.toMatch(FAILURE);
+  } finally {
+    telegram.close();
+  }
+}, 200_000);

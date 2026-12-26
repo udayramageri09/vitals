@@ -28,13 +28,13 @@ import {
   checkBenchRedisUrl,
   checkBenchUrl,
 } from './bench-url.ts';
+import { readDrift } from './drift.ts';
 import {
   hostFor,
   REPLIES,
   startFakeTarget,
   type FakeTarget,
 } from './fake-target.ts';
-import { percentile } from './report.ts';
 import {
   countByMonitor,
   differentMonitors,
@@ -153,7 +153,7 @@ async function measure(sites: FakeTarget) {
       recheckRowsSaved: recheckRows.length,
     },
     recheckDuplicates: findRepeats(seen.recheckStarts).length,
-    scheduledToStartedMs: await readDrift(from, to),
+    scheduledToStartedMs: await readDrift(db, from, to),
     mostAtOnce: sites.most,
     outcomes: seen.outcomes,
     workerExitCodes: codes,
@@ -206,7 +206,7 @@ async function measure(sites: FakeTarget) {
         'A duplicate is a run (monitor and scheduled_at) whose probe started more than once in any of the workers. All starts count, also those of the warm-up.',
         'The fake sites count requests on their own. For every monitor, starts, requests and rows must be equal, with the re-checks.',
         'duplicates, runs, probesStarted and rowsSaved are about normal runs only. Re-checks have their own counts.',
-        'scheduledToStartedMs is started_at - scheduled_at. It is the real drift, because probes ran.',
+        'scheduledToStartedMs is started_at - scheduled_at of normal runs. It is the real drift, because probes ran.',
         'outcomes covers the whole run, with the warm-up. host_full counts jobs that were put back, not runs.',
         'late comes from the logs of the workers, which leave out the last part of a minute.',
       ],
@@ -316,20 +316,6 @@ async function savedRuns(
           (extract(epoch FROM scheduled_at) * 1000)::bigint AS id
         FROM check_results WHERE is_recheck = ${isRecheck}`;
   return rows.map(({ id }) => id);
-}
-
-async function readDrift(from: number, to: number) {
-  const rows = await db.$queryRaw<{ ms: number }[]>`
-    SELECT (extract(epoch FROM started_at - scheduled_at) * 1000)::int AS ms
-    FROM check_results
-    WHERE scheduled_at >= ${new Date(from)} AND scheduled_at < ${new Date(to)}
-      AND NOT is_recheck`;
-  const delays = rows.map(({ ms }) => ms);
-  return {
-    p50: percentile(delays, 50),
-    p99: percentile(delays, 99),
-    max: percentile(delays, 100),
-  };
 }
 
 /** Waits until most jobs are done, so few runs are cut off by the end. */
