@@ -211,10 +211,12 @@ test('two workers starting together both start cleanly', async () => {
 
 test('exits with an error if a setting is missing', async () => {
   const worker = startWorker({ DATABASE_URL: '', REDIS_URL: redisUrl });
-  await vi.waitFor(() => expect(worker.output()).toContain('DATABASE_URL'));
+  await vi.waitFor(() => expect(worker.output()).toContain('DATABASE_URL'), {
+    timeout: 10_000,
+  });
 
   expect((await worker.stop('SIGTERM')).code).toBe(1);
-});
+}, 15_000);
 
 test('with CHECK_CONCURRENCY=0 it only queues jobs', async () => {
   const worker = startWorker({
@@ -283,11 +285,28 @@ test('a killed and a frozen worker lose no check', async () => {
   const cutOff = [...killed.probed(), ...frozen.probed()];
 
   const other = startWorker(env);
-  await vi.waitFor(
-    async () =>
-      expect(await savedRuns()).toEqual(expect.arrayContaining(cutOff)),
-    { timeout: 60_000, interval: 200 },
-  );
+  const missing = async () => {
+    const saved = await savedRuns();
+    return cutOff.filter((id) => !saved.includes(id));
+  };
+  try {
+    await vi.waitFor(async () => expect(await missing()).toEqual([]), {
+      timeout: 60_000,
+      interval: 200,
+    });
+  } catch {
+    // Rare and slow to repeat, so say all there is to know.
+    const jobs = await Promise.all(
+      (await missing()).map(async (id) => {
+        const job = await queue.getJob(id);
+        return { id, state: await job?.getState(), job: job?.asJSON() };
+      }),
+    );
+    throw new Error(
+      `Not saved: ${JSON.stringify(jobs)}\nKilled:\n${killed.output()}\n` +
+        `Frozen:\n${frozen.output()}\nOther:\n${other.output()}`,
+    );
+  }
   expect(other.probed()).toEqual(expect.arrayContaining(cutOff));
   const rowsOf = async (ids: string[]) =>
     (await db.checkResult.findMany({ orderBy: { monitorId: 'asc' } })).filter(

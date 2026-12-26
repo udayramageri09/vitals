@@ -96,7 +96,10 @@ test('a failed tick is logged, and the next one queues the run', async () => {
   expect(log.error).toHaveBeenCalledWith(
     expect.stringMatching(/^Scheduler tick failed .*: no memory$/),
   );
-  expect(log.info).toHaveBeenCalledWith('Scheduler tick works again.');
+  // Logged when the tick ends, a moment after its job is in the queue.
+  await vi.waitFor(() =>
+    expect(log.info).toHaveBeenCalledWith('Scheduler tick works again.'),
+  );
 });
 
 test('rebuilds the schedule when Redis is emptied while it runs', async () => {

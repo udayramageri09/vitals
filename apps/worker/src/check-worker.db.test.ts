@@ -38,8 +38,10 @@ const hosts = new HostLimit(redis);
 /** What the site answers with, and after how long. */
 const site = { status: 200, ms: 0 };
 let server: Awaited<ReturnType<typeof startHttpServer>>;
-/** The IDs of the monitors published so far. */
-let published: number[] = [];
+/** The runs of this test. */
+let runs = new Set<string>();
+/** Those that were published, in order. */
+let published: string[] = [];
 const cleanUps: (() => Promise<void>)[] = [];
 
 beforeAll(async () => {
@@ -47,9 +49,13 @@ beforeAll(async () => {
   server = await startHttpServer((_request, response) => {
     setTimeout(() => response.writeHead(site.status).end(), site.ms);
   });
-  listener.on('message', (_channel, text) =>
-    published.push((JSON.parse(text) as { monitorId: number }).monitorId),
-  );
+  // Every worker on this Redis server sends to the same channel, whatever its
+  // database number is. So skip what a benchmark or a dev worker sends.
+  listener.on('message', (_channel, text) => {
+    const row = JSON.parse(text) as { monitorId: number; scheduledAt: string };
+    const id = runId({ ...row, scheduledAt: new Date(row.scheduledAt) });
+    if (runs.has(id)) published.push(id);
+  });
   await listener.subscribe(RESULTS_CHANNEL);
 });
 
@@ -61,6 +67,7 @@ beforeEach(async () => {
   Object.assign(site, { status: 200, ms: 0 });
   server.paths.length = 0;
   published = [];
+  runs = new Set();
 });
 
 afterEach(async () => {
@@ -91,7 +98,9 @@ async function addMonitor(host = '127.0.0.1'): Promise<Run> {
       timeoutMs: 10_000,
     },
   });
-  return { monitorId: id, scheduledAt: new Date() };
+  const run = { monitorId: id, scheduledAt: new Date() };
+  runs.add(runId(run));
+  return run;
 }
 
 const nextRun = (run: Run): Run => ({
@@ -156,7 +165,7 @@ test('checks a queued run, saves it and publishes it', async () => {
   expect(await rows()).toMatchObject([{ ...run, ok: true, statusCode: 200 }]);
   expect(worker.probed).toEqual([runId(run)]);
   expect(server.paths).toHaveLength(1);
-  await vi.waitFor(() => expect(published).toEqual([run.monitorId]));
+  await vi.waitFor(() => expect(published).toEqual([runId(run)]));
 });
 
 test('a site that is down completes its job, with one probe', async () => {
@@ -187,7 +196,7 @@ test("a killed worker's job is finished by another worker", async () => {
   // The second probe can't be avoided: the first one's result is gone.
   expect(other.probed).toEqual([runId(run)]);
   expect(await rows()).toMatchObject([run]);
-  await vi.waitFor(() => expect(published).toEqual([run.monitorId]));
+  await vi.waitFor(() => expect(published).toEqual([runId(run)]));
 });
 
 test('killed after saving: published by another worker, not probed again', async () => {
@@ -205,7 +214,7 @@ test('killed after saving: published by another worker, not probed again', async
   expect(await outcomeOf(run)).toBe('already_saved');
   expect(other.probed).toEqual([]);
   expect(await rows()).toEqual([saved]);
-  await vi.waitFor(() => expect(published).toEqual([run.monitorId]));
+  await vi.waitFor(() => expect(published).toEqual([runId(run)]));
 });
 
 test('a worker that lost its lock leaves the job to its new owner', async () => {
@@ -284,9 +293,9 @@ test('a full host does not hold up another site, and stays one job', async () =>
 });
 
 test('never more than 5 checks on one host, with two workers', async () => {
-  const runs: Run[] = [];
-  for (let i = 0; i < 12; i++) runs.push(await addMonitor());
-  await addJobs(queue, runs);
+  const all: Run[] = [];
+  for (let i = 0; i < 12; i++) all.push(await addMonitor());
+  await addJobs(queue, all);
   let now = 0;
   let most = 0;
   const counted: CheckParts['probe'] = async (input) => {
@@ -299,7 +308,7 @@ test('never more than 5 checks on one host, with two workers', async () => {
 
   startWorker({ changes: { probe: counted } });
   startWorker({ changes: { probe: counted } });
-  for (const run of runs) {
+  for (const run of all) {
     await vi.waitFor(async () => expect(await stateOf(run)).toBe('completed'), {
       timeout: 15_000,
     });
@@ -338,6 +347,20 @@ test('without Postgres the job is put back and nothing is probed', async () => {
   await waitForState(run, 'delayed');
 
   expect(worker.probed).toEqual([]);
+});
+
+test('if Redis gives no host slot, the job is put back', async () => {
+  const run = await addMonitor();
+  await addJobs(queue, [run]);
+  const down = () => Promise.reject(new Error('Command timed out'));
+
+  const worker = startWorker({
+    changes: { hosts: { take: down, release: down } },
+  });
+  await waitForState(run, 'delayed');
+
+  expect(worker.probed).toEqual([]);
+  expect(worker.log.error).not.toHaveBeenCalled();
 });
 
 test('stopping lets a check finish that is nearly done', async () => {

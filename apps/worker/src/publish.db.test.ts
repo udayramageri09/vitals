@@ -27,8 +27,11 @@ const row: CheckResult = {
 };
 
 test('a listener gets the whole row as JSON', async () => {
+  // A dev worker on the same Redis server sends to this channel too.
   const message = new Promise<string>((resolve) =>
-    listener.on('message', (_channel, text) => resolve(text)),
+    listener.on('message', (_channel, text) => {
+      if (text.includes('2026-01-01T10:00:00.123Z')) resolve(text);
+    }),
   );
   await listener.subscribe(RESULTS_CHANNEL);
 
