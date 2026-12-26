@@ -1,5 +1,7 @@
 import { spawn, type ChildProcess } from 'node:child_process';
 import { once } from 'node:events';
+import type { RequestListener } from 'node:http';
+import { setTimeout as sleep } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { createDb } from '@vitals/db';
 import {
@@ -29,12 +31,16 @@ const queue = createCheckQueue(redis);
 const workers: ChildProcess[] = [];
 /** While true, the site accepts requests but never answers them. */
 let siteHangs = false;
-let server: Awaited<ReturnType<typeof startHttpServer>>;
+const answer: RequestListener = (_request, response) => {
+  if (!siteHangs) response.end();
+};
+type Server = Awaited<ReturnType<typeof startHttpServer>>;
+let server: Server;
+/** Sites of one test only. */
+const ownSites: Server[] = [];
 
 beforeAll(async () => {
-  server = await startHttpServer((_request, response) => {
-    if (!siteHangs) response.end();
-  });
+  server = await startHttpServer(answer);
 });
 
 beforeEach(async () => {
@@ -59,6 +65,7 @@ beforeEach(async () => {
 
 afterEach(() => {
   for (const worker of workers.splice(0)) worker.kill('SIGKILL');
+  for (const site of ownSites.splice(0)) site.close();
 });
 
 afterAll(async () => {
@@ -69,6 +76,19 @@ afterAll(async () => {
   await resetRedis(redis);
   await redis.quit();
 });
+
+/** Gives every monitor its own address, so the limit per host is never hit. */
+async function useOwnSites(): Promise<void> {
+  for (const { id } of await db.monitor.findMany()) {
+    const host = `127.0.2.${id}`;
+    const site = await startHttpServer(answer, undefined, host);
+    ownSites.push(site);
+    await db.monitor.update({
+      where: { id },
+      data: { target: `http://${host}:${site.port}/` },
+    });
+  }
+}
 
 /** Starts the real worker process, as npm start does. */
 function startWorker(env: {
@@ -264,6 +284,8 @@ test('stopping during slow checks gives them back to the queue', async () => {
 
 // With the real lock times, so this one is slow.
 test('a killed and a frozen worker lose no check', async () => {
+  // On one host, one worker could take all slots and the other get no check.
+  await useOwnSites();
   const env = {
     DATABASE_URL: postgresUrl,
     REDIS_URL: redisUrl,
@@ -281,8 +303,15 @@ test('a killed and a frozen worker lose no check', async () => {
   );
   frozen.signal('SIGSTOP');
   await killed.stop('SIGKILL');
+  // Inserts that Postgres had already received may still finish.
+  await sleep(500);
   siteHangs = false;
-  const cutOff = [...killed.probed(), ...frozen.probed()];
+  // A check that timed out before the kill already has its row.
+  const savedBefore = await savedRuns();
+  const cutOff = [...killed.probed(), ...frozen.probed()].filter(
+    (id) => !savedBefore.includes(id),
+  );
+  expect(cutOff).not.toHaveLength(0);
 
   const other = startWorker(env);
   const missing = async () => {

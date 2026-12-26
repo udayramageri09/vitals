@@ -4,8 +4,12 @@ import { createServer as createHttpsServer } from 'node:https';
 import type { AddressInfo } from 'node:net';
 import { key } from './tls-server.ts';
 
-// An HTTP server on 127.0.0.1, or HTTPS when a certificate is given.
-export async function startHttpServer(handler: RequestListener, cert?: string) {
+// An HTTP server on a local address, or HTTPS when a certificate is given.
+export async function startHttpServer(
+  handler: RequestListener,
+  cert?: string,
+  host = '127.0.0.1',
+) {
   // The path of every request received.
   const paths: string[] = [];
   const listener: RequestListener = (request, response) => {
@@ -16,7 +20,7 @@ export async function startHttpServer(handler: RequestListener, cert?: string) {
     ? createHttpsServer({ key, cert }, listener)
     : createServer(listener);
   server.on('tlsClientError', () => {});
-  server.listen(0, '127.0.0.1');
+  server.listen(0, host);
   await once(server, 'listening');
 
   return {
