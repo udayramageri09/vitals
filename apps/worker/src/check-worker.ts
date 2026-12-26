@@ -13,7 +13,8 @@ import { readCheck, saveResult } from './results.ts';
 import { TimeLimitError } from './time-limit.ts';
 
 const SUMMARY_MS = 60_000;
-const DATABASE_RETRY_MS = 5000;
+/** While Postgres or Redis doesn't answer. */
+const OUTAGE_RETRY_MS = 5000;
 /** Why a check is stopped when the worker shuts down. */
 const GIVE_BACK = new Error('The worker is stopping.');
 
@@ -163,8 +164,8 @@ export function startCheckWorker(options: CheckWorkerOptions): CheckWorker {
       // Random, so jobs for the same host don't all come back together.
       return await putBack(job, token, 1000 + Math.random() * 1000);
     }
-    if (outcome === 'database_down') {
-      return await putBack(job, token, DATABASE_RETRY_MS);
+    if (outcome === 'database_down' || outcome === 'redis_down') {
+      return await putBack(job, token, OUTAGE_RETRY_MS);
     }
     return outcome;
   }
@@ -210,6 +211,7 @@ function noCounts() {
     too_old: 0,
     host_full: 0,
     database_down: 0,
+    redis_down: 0,
     given_back: 0,
     failed: 0,
   };

@@ -28,7 +28,8 @@ export type Outcome =
   | 'too_old'
   /** Not probed. Try the same job again soon. */
   | 'host_full'
-  | 'database_down';
+  | 'database_down'
+  | 'redis_down';
 
 export interface CheckParts {
   read: (run: Run) => Promise<CheckState>;
@@ -66,7 +67,7 @@ export async function runCheck(
   const { target } = current;
   if (isTooOld(run, target)) return 'too_old';
   const result = await probeWithSlot(target);
-  if (!result) return 'host_full';
+  if (typeof result === 'string') return result;
 
   const row = await retryFor(() => parts.save(run, result), {
     forMs: SAVE_MS,
@@ -93,16 +94,24 @@ export async function runCheck(
     }
   }
 
-  /** Null if the host is full. Holds the slot only while the probe runs. */
+  /** Holds the slot only while the probe runs. Without one, it says why. */
   async function probeWithSlot({
     type,
     target,
     timeoutMs,
-  }: CheckTarget): Promise<ProbeResult | null> {
+  }: CheckTarget): Promise<ProbeResult | 'host_full' | 'redis_down'> {
     // An invalid target has no host. The probe then says what is wrong.
     const host = targetHost(type, target);
-    const slot = host === null ? null : await parts.hosts.take(host);
-    if (host !== null && slot === null) return null;
+    let slot: string | null = null;
+    if (host !== null) {
+      try {
+        slot = await parts.hosts.take(host);
+      } catch {
+        // Nothing was probed yet, so the job can simply be done later.
+        return 'redis_down';
+      }
+      if (slot === null) return 'host_full';
+    }
     try {
       signal.throwIfAborted();
       parts.onProbe(run);

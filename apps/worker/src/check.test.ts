@@ -219,6 +219,18 @@ test('a full host is not probed', async () => {
   expect(calls).toEqual(['read', 'take']);
 });
 
+test('if Redis gives no slot because it is down, nothing is probed', async () => {
+  const p = parts({
+    hosts: {
+      take: () => Promise.reject(new Error('Command timed out')),
+      release: () => Promise.resolve(),
+    },
+  });
+
+  expect(await check(p)).toBe('redis_down');
+  expect(calls).toEqual(['read', 'take']);
+});
+
 test('an invalid target needs no slot and is still checked', async () => {
   const p = parts({
     read: () =>
