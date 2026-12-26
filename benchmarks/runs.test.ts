@@ -5,6 +5,7 @@ import {
   differentMonitors,
   findRepeats,
   sortRuns,
+  unsavedWarning,
 } from './runs.ts';
 
 test('every expected run is counted in one group', () => {
@@ -34,6 +35,25 @@ test('late runs outside the measured time do not hide a missing one', () => {
   };
   expect(sortRuns(new Set(['1-0']), none, 3).missing).toBe(0);
   expect(sortRuns(new Set(['1-0', '2-0']), none, 0).missing).toBe(1);
+});
+
+test('warns if an expected run was not saved', () => {
+  const runs = { expected: 9, saved: 9, busy: 0, late: 0, tooOld: 0 };
+  // A late run from outside the measured time is no reason to warn.
+  expect(unsavedWarning({ ...runs, late: 2, missing: 0 })).toBeNull();
+  expect(
+    unsavedWarning({
+      expected: 9,
+      saved: 2,
+      busy: 1,
+      late: 3,
+      tooOld: 2,
+      missing: 1,
+    }),
+  ).toBe(
+    'WARNING: 7 of 9 expected runs were not saved ' +
+      '(1 busy, 3 late, 2 too old, 1 missing).',
+  );
 });
 
 test('finds runs that started more than once', () => {

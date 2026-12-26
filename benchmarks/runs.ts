@@ -68,6 +68,18 @@ export function sortRuns(
   return { ...counts, late, missing };
 }
 
+/** Null if every expected run was saved. */
+export function unsavedWarning(
+  runs: ReturnType<typeof sortRuns>,
+): string | null {
+  const { expected, saved, busy, late, tooOld, missing } = runs;
+  if (saved === expected) return null;
+  return (
+    `WARNING: ${expected - saved} of ${expected} expected runs were not saved ` +
+    `(${busy} busy, ${late} late, ${tooOld} too old, ${missing} missing).`
+  );
+}
+
 /** The runs that are in the list more than once. */
 export function findRepeats(runs: string[]): string[] {
   const seen = new Set<string>();

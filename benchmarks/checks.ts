@@ -39,6 +39,7 @@ import {
   expectedRuns,
   findRepeats,
   sortRuns,
+  unsavedWarning,
 } from './runs.ts';
 import { save } from './save.ts';
 
@@ -207,9 +208,16 @@ async function measure(sites: FakeTarget) {
   }
 }
 
-function report(result: { targetMet: boolean; notes: string[] }) {
+function report(result: {
+  targetMet: boolean;
+  notes: string[];
+  runs: ReturnType<typeof sortRuns>;
+}) {
   console.log(JSON.stringify({ ...result, notes: undefined }, null, 2));
   console.log(result.targetMet ? 'Target met.' : 'WARNING: target NOT met.');
+  // Not part of the target, so it needs its own line.
+  const warning = unsavedWarning(result.runs);
+  if (warning) console.log(warning);
 }
 
 async function waitUntil(endsAt: number): Promise<null> {
