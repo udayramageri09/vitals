@@ -1,7 +1,7 @@
 {
   "addByHand": {
-    "power": "plugged in or battery?",
-    "otherLoad": "other apps?"
+    "power": "plugged in",
+    "otherLoad": "Docker and VS Code"
   },
   "conditions": {
     "date": "2026-12-26T19:32:52.550Z",
@@ -91,12 +91,7 @@
     "given_back": 0,
     "failed": 0
   },
-  "workerExitCodes": [
-    0,
-    0,
-    0,
-    0
-  ],
+  "workerExitCodes": [0, 0, 0, 0],
   "workerErrors": {
     "count": 0,
     "first": []
