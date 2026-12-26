@@ -16,11 +16,13 @@ import { QueueEvents } from 'bullmq';
 import { Redis } from 'ioredis';
 import { CHECK_QUEUE } from '../apps/worker/src/queue.ts';
 import { emptyRedis } from '../apps/worker/test/redis.ts';
+import { workerEnv } from '../apps/worker/test/worker-env.ts';
 import {
   dropDatabase,
   recreateDatabase,
 } from '../packages/db/test/global-setup.ts';
 import { runPrisma } from '../packages/db/test/prisma.ts';
+import { startHttpServer } from '../packages/probe/test/http-server.ts';
 import {
   BENCH_REDIS_DATABASE,
   checkBenchRedisUrl,
@@ -88,6 +90,7 @@ const seen = {
 
 async function main() {
   const sites = await startFakeTarget();
+  online = await startHttpServer((_request, response) => response.end());
   const eventsRedis = redis.duplicate({ maxRetriesPerRequest: null });
   const events = new QueueEvents(CHECK_QUEUE, { connection: eventsRedis });
   events.on('deduplicated', ({ deduplicatedJobId }) => {
@@ -109,6 +112,7 @@ async function main() {
     await events.close();
     eventsRedis.disconnect();
     sites.close();
+    online.close();
     await db.$disconnect();
     await emptyRedis(redis, BENCH_REDIS_DATABASE);
     await redis.quit();
@@ -350,6 +354,8 @@ interface WorkerProcess {
   kill(): Promise<void>;
 }
 const workers: WorkerProcess[] = [];
+/** Tells the workers that they are online. Not one of the counted sites. */
+let online: Awaited<ReturnType<typeof startHttpServer>>;
 
 /** Starts the real worker, with its log of probes turned on. */
 function startWorker(): WorkerProcess {
@@ -357,12 +363,12 @@ function startWorker(): WorkerProcess {
     process.execPath,
     [fileURLToPath(new URL('../apps/worker/src/index.ts', import.meta.url))],
     {
-      env: {
-        PATH: process.env.PATH,
+      env: workerEnv({
         DATABASE_URL: target.url,
         REDIS_URL: redisUrl,
         LOG_CHECKS: '1',
-      },
+        ONLINE_CHECK_URLS: `http://127.0.0.1:${online.port}/`,
+      }),
       stdio: ['ignore', 'pipe', 'pipe'],
     },
   );

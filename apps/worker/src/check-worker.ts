@@ -20,7 +20,7 @@ import { readCheck, saveResult } from './results.ts';
 import { TimeLimitError } from './time-limit.ts';
 
 const SUMMARY_MS = 60_000;
-/** While Postgres or Redis doesn't answer. */
+/** While Postgres, Redis or the internet can't be reached. */
 const OUTAGE_RETRY_MS = 5000;
 /**
  * How many times a job may lose its worker. The default of 1 fails it for good
@@ -64,17 +64,28 @@ export interface CheckWorker {
   bullWorker: Worker<CheckJob, Outcome>;
 }
 
+export interface CheckPartsOptions {
+  db: Db;
+  redis: Redis;
+  queue: CheckQueue;
+  isOnline: () => Promise<boolean>;
+  log: Log;
+  onProbe?: (run: CheckRun) => void;
+}
+
 /** The real parts of a check. */
-export function createCheckParts(
-  db: Db,
-  redis: Redis,
-  queue: CheckQueue,
-  log: Log,
-  onProbe: (run: CheckRun) => void = () => {},
-): CheckParts {
+export function createCheckParts({
+  db,
+  redis,
+  queue,
+  isOnline,
+  log,
+  onProbe = () => {},
+}: CheckPartsOptions): CheckParts {
   return {
     read: (run) => readCheck(db, run),
     probe,
+    isOnline,
     save: (run, result) => saveResult(db, run, result),
     publish: (row) => publishResult(redis, row),
     apply: (run) => applyResults(db, run),
@@ -180,7 +191,11 @@ export function startCheckWorker(options: CheckWorkerOptions): CheckWorker {
       // Random, so jobs for the same host don't all come back together.
       return await putBack(job, token, 1000 + Math.random() * 1000);
     }
-    if (outcome === 'database_down' || outcome === 'redis_down') {
+    if (
+      outcome === 'database_down' ||
+      outcome === 'redis_down' ||
+      outcome === 'vitals_offline'
+    ) {
       return await putBack(job, token, OUTAGE_RETRY_MS);
     }
     return outcome;
@@ -229,6 +244,7 @@ function noCounts() {
     host_full: 0,
     database_down: 0,
     redis_down: 0,
+    vitals_offline: 0,
     given_back: 0,
     failed: 0,
   };

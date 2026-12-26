@@ -16,6 +16,7 @@ import { QueueEvents, Worker } from 'bullmq';
 import { Redis } from 'ioredis';
 import { CHECK_QUEUE } from '../apps/worker/src/queue.ts';
 import { emptyRedis } from '../apps/worker/test/redis.ts';
+import { workerEnv } from '../apps/worker/test/worker-env.ts';
 import {
   dropDatabase,
   recreateDatabase,
@@ -267,13 +268,14 @@ async function withWorker<T>(
     process.execPath,
     [fileURLToPath(new URL('../apps/worker/src/index.ts', import.meta.url))],
     {
-      env: {
-        PATH: process.env.PATH,
+      env: workerEnv({
         DATABASE_URL: target.url,
         REDIS_URL: redisUrl,
         // Only schedule. The dummy worker takes the jobs.
         CHECK_CONCURRENCY: '0',
-      },
+        // Without checks it is never used.
+        ONLINE_CHECK_URLS: 'http://127.0.0.1:1/',
+      }),
       stdio: ['ignore', 'pipe', 'pipe'],
     },
   );

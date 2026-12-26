@@ -1,5 +1,6 @@
 import { setTimeout as sleep } from 'node:timers/promises';
 import { createDb, maintainPartitions } from '@vitals/db';
+import { probe } from '@vitals/probe';
 import {
   afterAll,
   afterEach,
@@ -24,6 +25,7 @@ import {
 } from './check-worker.ts';
 import { runId, type Run } from './due-set.ts';
 import { HostLimit } from './host-limit.ts';
+import { createOnlineTest } from './online.ts';
 import { RESULTS_CHANNEL } from './publish.ts';
 import { addJobs, createCheckQueue } from './queue.ts';
 import { TimeLimitError } from './time-limit.ts';
@@ -119,9 +121,14 @@ function startWorker({
   };
   const probed: string[] = [];
   const parts = {
-    ...createCheckParts(db, redis, queue, log, (run) =>
-      probed.push(runId(run)),
-    ),
+    ...createCheckParts({
+      db,
+      redis,
+      queue,
+      isOnline: () => Promise.resolve(true),
+      log,
+      onProbe: (run) => probed.push(runId(run)),
+    }),
     ...changes,
   };
   const worker = startCheckWorker({
@@ -246,9 +253,7 @@ test('a worker that lost its lock leaves the job to its new owner', async () => 
   const heldBack =
     (until: Promise<void>): CheckParts['probe'] =>
     async (input) => {
-      const result = await createCheckParts(db, redis, queue, console).probe(
-        input,
-      );
+      const result = await probe(input);
       await until;
       return result;
     };
@@ -323,9 +328,7 @@ test('never more than 5 checks on one host, with two workers', async () => {
   let most = 0;
   const counted: CheckParts['probe'] = async (input) => {
     most = Math.max(most, ++now);
-    const result = await createCheckParts(db, redis, queue, console).probe(
-      input,
-    );
+    const result = await probe(input);
     now--;
     return result;
   };
@@ -637,3 +640,68 @@ test('no re-check of a monitor that was paused meanwhile', async () => {
   expect((await queue.getJob(job!.id!))?.returnvalue).toBe('paused');
   expect(await rows()).toHaveLength(1);
 });
+
+test('our network fails and comes back, and one site is really down', async () => {
+  // Everything is reached through ports that can be cut off.
+  const target = new URL(`http://127.0.0.1:${server.port}/`);
+  const outside = await createProxy(target);
+  const healthySite = await createProxy(target);
+  const brokenSite = await createProxy(target);
+  cleanUps.push(() => outside.down());
+  cleanUps.push(() => healthySite.down());
+  const healthy = await addMonitor();
+  const broken = await addMonitor();
+  for (const [run, site] of [
+    [healthy, healthySite],
+    [broken, brokenSite],
+  ] as const) {
+    await db.monitor.update({
+      where: { id: run.monitorId },
+      data: { target: site.url },
+    });
+  }
+  const log = { info: vi.fn(), error: vi.fn() };
+  const worker = startWorker({
+    changes: {
+      isOnline: createOnlineTest({ urls: [outside.url], probe, log }),
+    },
+  });
+
+  // Our network is down, so both sites fail, twice each.
+  await addJobs(queue, [healthy, broken]);
+  await vi.waitFor(() => expect(worker.probed).toHaveLength(4), {
+    timeout: 10_000,
+  });
+  await waitForState(healthy, 'delayed');
+  await waitForState(broken, 'delayed');
+  expect(await rows()).toEqual([]);
+  expect(await db.monitorState.count()).toBe(0);
+  expect(await db.incident.count()).toBe(0);
+  expect(log.error).toHaveBeenCalledTimes(1);
+
+  // The network is back, but one site is still down.
+  const backAt = new Date();
+  await outside.up();
+  await healthySite.up();
+  await vi.waitFor(async () => expect(await db.incident.count()).toBe(1), {
+    timeout: 20_000,
+    interval: 50,
+  });
+  await waitForState(healthy, 'completed');
+
+  const [incident] = await db.incident.findMany();
+  expect(incident).toMatchObject({
+    monitorId: broken.monitorId,
+    cause: 'connection_refused',
+    closedAt: null,
+  });
+  // Nothing from the time offline counts, so it opens after that.
+  expect(incident!.openedAt.getTime()).toBeGreaterThanOrEqual(backAt.getTime());
+  expect(
+    await db.monitorState.findMany({ orderBy: { monitorId: 'asc' } }),
+  ).toMatchObject([
+    { monitorId: healthy.monitorId, status: 'up' },
+    { monitorId: broken.monitorId, status: 'down' },
+  ]);
+  expect(log.info.mock.calls).toEqual([['Vitals is online again.']]);
+}, 40_000);

@@ -20,6 +20,7 @@ import { dropPartitions, listPartitions } from '../test/partitions.ts';
 import { createProxy } from '../test/proxy.ts';
 import { checkTestRedisUrl } from '../test/redis-url.ts';
 import { connectTestRedis, resetRedis } from '../test/redis.ts';
+import { workerEnv } from '../test/worker-env.ts';
 import { runId } from './due-set.ts';
 import { createCheckQueue } from './queue.ts';
 
@@ -36,11 +37,14 @@ const answer: RequestListener = (_request, response) => {
 };
 type Server = Awaited<ReturnType<typeof startHttpServer>>;
 let server: Server;
+/** Always answers, so the workers think that they are online. */
+let online: Server;
 /** Sites of one test only. */
 const ownSites: Server[] = [];
 
 beforeAll(async () => {
   server = await startHttpServer(answer);
+  online = await startHttpServer((_request, response) => response.end());
 });
 
 beforeEach(async () => {
@@ -70,6 +74,7 @@ afterEach(() => {
 
 afterAll(async () => {
   server.close();
+  online.close();
   await dropPartitions(db);
   await db.$disconnect();
   await queue.close();
@@ -96,11 +101,17 @@ function startWorker(env: {
   REDIS_URL: string;
   CHECK_CONCURRENCY?: string;
   LOG_CHECKS?: string;
+  ONLINE_CHECK_URLS?: string;
 }) {
   const worker = spawn(
     process.execPath,
     [fileURLToPath(new URL('index.ts', import.meta.url))],
-    { env: { PATH: process.env.PATH, ...env } },
+    {
+      env: workerEnv({
+        ONLINE_CHECK_URLS: `http://127.0.0.1:${online.port}/`,
+        ...env,
+      }),
+    },
   );
   workers.push(worker);
   let output = '';
@@ -465,3 +476,23 @@ test('killed after saving but before updating the state: another worker opens th
   expect(await db.checkResult.findMany()).toEqual(saved);
   expect(await other.stop('SIGTERM')).toMatchObject({ code: 0 });
 }, 90_000);
+
+test('says at the start if it can not reach the internet', async () => {
+  const worker = startWorker({
+    DATABASE_URL: postgresUrl,
+    REDIS_URL: redisUrl,
+    // Nothing listens on port 1.
+    ONLINE_CHECK_URLS: 'http://127.0.0.1:1/',
+  });
+
+  await vi.waitFor(
+    () =>
+      expect(worker.output()).toContain(
+        'Vitals looks offline: no answer from 127.0.0.1:1.',
+      ),
+    { timeout: 10_000 },
+  );
+  // Checks that get an answer still count.
+  await waitForResults();
+  expect(await worker.stop('SIGTERM')).toMatchObject({ code: 0 });
+}, 30_000);

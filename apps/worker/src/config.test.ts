@@ -1,5 +1,5 @@
 import { expect, test } from 'vitest';
-import { readConfig } from './config.ts';
+import { DEFAULT_ONLINE_URLS, readConfig } from './config.ts';
 
 const good = {
   DATABASE_URL: 'postgresql://user:hunter2@localhost:5434/vitals',
@@ -12,6 +12,7 @@ test('reads both URLs, and has defaults for the rest', () => {
     redisUrl: good.REDIS_URL,
     checkConcurrency: 50,
     logChecks: false,
+    onlineUrls: DEFAULT_ONLINE_URLS,
   });
 });
 
@@ -53,3 +54,20 @@ test.each([
   expect(read).toThrow(`${name} must be a URL`);
   expect(read).toThrow(/^(?!.*hunter2)/);
 });
+
+test('ONLINE_CHECK_URLS replaces the default sites', () => {
+  const ONLINE_CHECK_URLS = 'https://a.test/, http://127.0.0.1:8080/';
+  expect(readConfig({ ...good, ONLINE_CHECK_URLS }).onlineUrls).toEqual([
+    'https://a.test/',
+    'http://127.0.0.1:8080/',
+  ]);
+});
+
+test.each(['a.test', 'ftp://a.test/', 'https://a.test/,'])(
+  'rejects ONLINE_CHECK_URLS %s',
+  (value) => {
+    expect(() => readConfig({ ...good, ONLINE_CHECK_URLS: value })).toThrow(
+      'ONLINE_CHECK_URLS must be',
+    );
+  },
+);

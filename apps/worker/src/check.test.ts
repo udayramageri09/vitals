@@ -55,6 +55,7 @@ function parts(changes: Partial<CheckParts> = {}) {
   const all = {
     read: () => Promise.resolve(ready()),
     probe: () => Promise.resolve(down),
+    isOnline: () => Promise.resolve(true),
     save: () => Promise.resolve(row),
     publish: () => Promise.resolve(),
     apply: () => Promise.resolve(null),
@@ -78,6 +79,7 @@ function parts(changes: Partial<CheckParts> = {}) {
   return {
     read: note('read', all.read),
     probe: note('probe', all.probe),
+    isOnline: note('isOnline', all.isOnline),
     save: note('save', all.save),
     publish: note('publish', all.publish),
     apply: note('apply', all.apply),
@@ -105,6 +107,7 @@ test('a site that is down is saved and published', async () => {
     'onProbe',
     'probe',
     'release',
+    'isOnline',
     'save',
     'publish',
     'apply',
@@ -232,6 +235,43 @@ test('a bug while applying fails the check, but the result is published', async 
   expect(p.publish).toHaveBeenCalledTimes(1);
 });
 
+test('a failure while vitals is offline is not saved', async () => {
+  const p = parts({ isOnline: () => Promise.resolve(false) });
+
+  expect(await check(p)).toBe('vitals_offline');
+  // The slot is free before the online test, which can take seconds.
+  expect(calls).toEqual([
+    ...['read', 'take', 'onProbe', 'probe', 'release', 'isOnline'],
+  ]);
+});
+
+test('the online test starts only after the probe has failed', async () => {
+  const probed = Promise.withResolvers<ProbeResult>();
+  const p = parts({ probe: () => probed.promise });
+
+  const outcome = check(p);
+  await vi.advanceTimersByTimeAsync(9000);
+  expect(p.isOnline).not.toHaveBeenCalled();
+  probed.resolve(down);
+
+  expect(await outcome).toBe('saved');
+  expect(p.isOnline).toHaveBeenCalledTimes(1);
+});
+
+test.each([
+  ['is up', { ok: true, failureReason: null }],
+  ['is up, with a status', { ok: true, failureReason: null, statusCode: 200 }],
+  ['sent an error', { failureReason: 'http_status', statusCode: 500 }],
+] as const)('no online test if the site %s', async (_name, changes) => {
+  const p = parts({
+    probe: () => Promise.resolve({ ...down, ...changes }),
+    isOnline: () => Promise.resolve(false),
+  });
+
+  expect(await check(p)).toBe('saved');
+  expect(p.isOnline).not.toHaveBeenCalled();
+});
+
 /** The state after the row above, which was the first failure. */
 const suspect: AlertState = {
   ...INITIAL_STATE,
@@ -291,9 +331,9 @@ test.each([
 );
 
 test('a job has time for all parts of the slowest check', () => {
-  // 15 read + 5 slot + 35 probe + 30 save + 5 publish + 10 apply
+  // 15 read + 5 slot + 35 probe + 5 online + 30 save + 5 publish + 10 apply
   // + 5 queue the re-check
-  expect(LONGEST_CHECK_MS).toBe(105_000);
+  expect(LONGEST_CHECK_MS).toBe(110_000);
   expect(JOB_MS).toBeGreaterThan(LONGEST_CHECK_MS);
 });
 

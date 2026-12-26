@@ -4,6 +4,7 @@ import { targetHost, type ProbeInput, type ProbeResult } from '@vitals/probe';
 import { isConnectionError } from './db-errors.ts';
 import type { HostLimit } from './host-limit.ts';
 import { describeError, type Log } from './loop.ts';
+import { ONLINE_MS } from './online.ts';
 import type { CheckRun } from './queue.ts';
 import type { CheckState, CheckTarget } from './results.ts';
 import { retryFor, TimeLimitError, withTimeout } from './time-limit.ts';
@@ -24,6 +25,7 @@ export const LONGEST_CHECK_MS =
   READ_MS +
   SLOT_MS +
   (MAX_TIMEOUT_MS + PROBE_EXTRA_MS) +
+  ONLINE_MS +
   SAVE_MS +
   PUBLISH_MS +
   APPLY_MS +
@@ -48,11 +50,15 @@ export type Outcome =
   | 'host_full'
   /** Not probed, or saved but not applied. The same job can do the rest. */
   | 'database_down'
-  | 'redis_down';
+  | 'redis_down'
+  /** Probed, but the failure may be ours, so it isn't saved. Try again soon. */
+  | 'vitals_offline';
 
 export interface CheckParts {
   read: (run: CheckRun) => Promise<CheckState>;
   probe: (input: ProbeInput) => Promise<ProbeResult>;
+  /** Can this machine reach the internet? Asked only after a failure. */
+  isOnline: () => Promise<boolean>;
   save: (run: CheckRun, result: ProbeResult) => Promise<CheckResult | null>;
   publish: (row: CheckResult) => Promise<void>;
   /** Updates the monitor's state and incident. Null if it is paused. */
@@ -90,6 +96,10 @@ export async function runCheck(
   if (isTooOld(run, target)) return 'too_old';
   const result = await probeWithSlot(target);
   if (typeof result === 'string') return result;
+  // An HTTP status came from the site, so our side works. Anything else may be
+  // our own network. By now the host slot has been given back.
+  const gotAnswer = result.ok || result.statusCode !== null;
+  if (!gotAnswer && !(await parts.isOnline())) return 'vitals_offline';
 
   const row = await retryFor(() => parts.save(run, result), {
     forMs: SAVE_MS,

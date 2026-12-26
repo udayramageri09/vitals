@@ -5,6 +5,8 @@ export interface Config {
   checkConcurrency: number;
   /** Print each run just before it is probed, so repeats can be counted. */
   logChecks: boolean;
+  /** Sites that are asked for an answer to see if we are online ourselves. */
+  onlineUrls: string[];
 }
 
 /**
@@ -13,6 +15,12 @@ export interface Config {
  */
 const DEFAULT_CHECK_CONCURRENCY = 50;
 
+/** Two companies, so one of them having an outage doesn't matter. */
+export const DEFAULT_ONLINE_URLS = [
+  'https://www.gstatic.com/generate_204',
+  'https://one.one.one.one/',
+];
+
 /** Throws if a value is missing or wrong. Errors never show the value. */
 export function readConfig(env: NodeJS.ProcessEnv): Config {
   return {
@@ -20,7 +28,22 @@ export function readConfig(env: NodeJS.ProcessEnv): Config {
     redisUrl: readUrl(env, 'REDIS_URL', ['redis:', 'rediss:']),
     checkConcurrency: readCheckConcurrency(env.CHECK_CONCURRENCY),
     logChecks: env.LOG_CHECKS === '1',
+    onlineUrls: readOnlineUrls(env.ONLINE_CHECK_URLS),
   };
+}
+
+/** One or more URLs, separated by commas. */
+export function readOnlineUrls(value: string | undefined): string[] {
+  if (!value) return DEFAULT_ONLINE_URLS;
+  const urls = value.split(',').map((url) => url.trim());
+  const isHttp = (url: string) =>
+    URL.canParse(url) && /^https?:$/.test(new URL(url).protocol);
+  if (!urls.every(isHttp)) {
+    throw new Error(
+      'ONLINE_CHECK_URLS must be http or https URLs, separated by commas.',
+    );
+  }
+  return urls;
 }
 
 function readCheckConcurrency(value: string | undefined): number {

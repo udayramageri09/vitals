@@ -1,9 +1,11 @@
 import { createDb, maintainPartitions } from '@vitals/db';
+import { probe } from '@vitals/probe';
 import { Redis } from 'ioredis';
 import { createCheckParts, startCheckWorker } from './check-worker.ts';
 import { readConfig, type Config } from './config.ts';
 import { DueSet, runId } from './due-set.ts';
 import { describeError } from './loop.ts';
+import { createOnlineTest } from './online.ts';
 import { startPartitionJob } from './partition-job.ts';
 import { createCheckQueue } from './queue.ts';
 import { startScheduler } from './scheduler.ts';
@@ -64,18 +66,32 @@ const jobsRedis = redis.duplicate({
   commandTimeout: undefined,
 });
 jobsRedis.on('error', () => {});
+const isOnline = createOnlineTest({
+  urls: config.onlineUrls,
+  probe,
+  log: console,
+});
 const checks =
   config.checkConcurrency === 0
     ? null
     : startCheckWorker({
         connection: jobsRedis,
-        parts: createCheckParts(db, redis, queue, console, (run) => {
-          if (!config.logChecks) return;
-          console.log(`${run.recheck ? 'Re-check' : 'Probe'} ${runId(run)}`);
+        parts: createCheckParts({
+          db,
+          redis,
+          queue,
+          isOnline,
+          log: console,
+          onProbe(run) {
+            if (!config.logChecks) return;
+            console.log(`${run.recheck ? 'Re-check' : 'Probe'} ${runId(run)}`);
+          },
         }),
         concurrency: config.checkConcurrency,
         log: console,
       });
+// Say it now if these sites can't be reached: no outage would be reported.
+if (checks) void isOnline();
 
 let stopping = false;
 for (const signal of ['SIGTERM', 'SIGINT'] as const) {
