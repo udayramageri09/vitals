@@ -6,6 +6,7 @@ import { readConfig, type Config } from './config.ts';
 import { DueSet, runId } from './due-set.ts';
 import { describeError } from './loop.ts';
 import { createOnlineTest } from './online.ts';
+import { startPausedLoop } from './paused.ts';
 import { startPartitionJob } from './partition-job.ts';
 import { createCheckQueue } from './queue.ts';
 import { startScheduler } from './scheduler.ts';
@@ -93,6 +94,8 @@ const checks =
 // Say it now if these sites can't be reached: no outage would be reported.
 if (checks) void isOnline();
 
+const paused = startPausedLoop(db, console);
+
 let stopping = false;
 for (const signal of ['SIGTERM', 'SIGINT'] as const) {
   // npm passes Ctrl+C on, so the same signal can arrive twice.
@@ -111,7 +114,12 @@ async function stop(): Promise<void> {
     process.exit(1);
   }, SHUTDOWN_MS).unref();
   try {
-    await Promise.all([scheduler.stop(), partitions.stop(), checks?.stop()]);
+    await Promise.all([
+      scheduler.stop(),
+      partitions.stop(),
+      paused.stop(),
+      checks?.stop(),
+    ]);
     await queue.close();
     jobsRedis.disconnect(); // Every job is finished or given back.
     // quit() needs a connection. Without one there is nothing to finish.

@@ -6,16 +6,17 @@ import {
 } from '@vitals/alerts';
 import type { Db } from '@vitals/db';
 import type { Run } from './due-set.ts';
-
-type Transaction = Parameters<Parameters<Db['$transaction']>[0]>[0];
+import {
+  lockMonitor,
+  TRANSACTION_WAIT_MS,
+  type Transaction,
+} from './monitor-lock.ts';
 
 /**
  * Most results applied at once. Normally there is one. More are left only if
  * earlier jobs were lost, and the next check applies what is still missing.
  */
 const MAX_RESULTS = 1000;
-/** The longest to wait for a free connection, and then for the transaction. */
-const WAIT_MS = 4000;
 
 /**
  * Updates a monitor's state from every saved result that is newer than the last
@@ -28,19 +29,14 @@ const WAIT_MS = 4000;
 export function applyResults(
   db: Db,
   { monitorId, scheduledAt }: Run,
-  { waitMs = WAIT_MS } = {},
+  { waitMs = TRANSACTION_WAIT_MS } = {},
 ): Promise<AlertState | null> {
   return db.$transaction(
     async (tx) => {
-      // Another worker with a result of this monitor waits here until this
-      // transaction ends. Saving results doesn't wait for this lock.
-      const [monitor] = await tx.$queryRaw<{ isActive: boolean }[]>`
-        SELECT is_active AS "isActive" FROM monitors
-        WHERE id = ${monitorId} FOR NO KEY UPDATE`;
+      // Another worker with a result of this monitor waits here.
+      const monitor = await lockMonitor(tx, monitorId);
       if (!monitor?.isActive) return null;
 
-      // Not in the query above: after waiting for the lock, that one would
-      // still return the state from before the wait.
       const saved = await tx.monitorState.findUnique({
         where: { monitorId },
         omit: { monitorId: true },

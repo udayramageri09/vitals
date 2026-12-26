@@ -26,6 +26,7 @@ import {
 import { runId, type Run } from './due-set.ts';
 import { HostLimit } from './host-limit.ts';
 import { createOnlineTest } from './online.ts';
+import { forgetPaused } from './paused.ts';
 import { RESULTS_CHANNEL } from './publish.ts';
 import { addJobs, createCheckQueue } from './queue.ts';
 import { TimeLimitError } from './time-limit.ts';
@@ -705,3 +706,67 @@ test('our network fails and comes back, and one site is really down', async () =
   ]);
   expect(log.info.mock.calls).toEqual([['Vitals is online again.']]);
 }, 40_000);
+
+test.each([
+  ['still paused', false, 'paused'],
+  ['resumed', true, 'state_changed'],
+])(
+  'a re-check queued before a pause is not done once the monitor is %s',
+  async (_name, resumed, outcome) => {
+    site.status = 500;
+    const run = await addMonitor();
+    await addJobs(queue, [run]);
+    const worker = startWorker();
+    await waitForState(run, 'completed');
+    const [job] = await rechecks();
+
+    await db.monitor.updateMany({ data: { isActive: false } });
+    await forgetPaused(db);
+    if (resumed) await db.monitor.updateMany({ data: { isActive: true } });
+    await job!.promote();
+
+    await vi.waitFor(async () =>
+      expect(await job!.getState()).toBe('completed'),
+    );
+    expect((await queue.getJob(job!.id!))?.returnvalue).toBe(outcome);
+    expect(worker.probed).toEqual([runId(run)]);
+    expect(await db.monitorState.count()).toBe(0);
+  },
+);
+
+test.each(['paused', 'deleted'])(
+  'a monitor %s during an outage, while its check is running',
+  async (change) => {
+    Object.assign(site, { status: 500, ms: 500 });
+    const run = await addMonitor();
+    const { monitorId } = run;
+    const openedAt = new Date(Date.now() - 60_000);
+    await db.incident.create({
+      data: { monitorId, openedAt, cause: 'http_status' },
+    });
+    await db.monitorState.create({
+      data: { monitorId, status: 'down', lastScheduledAt: openedAt },
+    });
+    await addJobs(queue, [run]);
+    const worker = startWorker();
+    await vi.waitFor(() => expect(server.paths).toHaveLength(1));
+
+    if (change === 'deleted') await db.monitor.deleteMany();
+    else await db.monitor.updateMany({ data: { isActive: false } });
+    await forgetPaused(db);
+    await waitForState(run, 'completed');
+
+    expect(await db.monitorState.count()).toBe(0);
+    expect(await rechecks()).toEqual([]);
+    expect(worker.log.error).not.toHaveBeenCalled();
+    if (change === 'deleted') {
+      expect(await outcomeOf(run)).toBe('deleted');
+      expect(await db.incident.count()).toBe(0);
+    } else {
+      expect(await outcomeOf(run)).toBe('saved');
+      expect(await db.incident.findMany()).toMatchObject([
+        { closeReason: 'paused' },
+      ]);
+    }
+  },
+);

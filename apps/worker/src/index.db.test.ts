@@ -497,3 +497,44 @@ test('says at the start if it can not reach the internet', async () => {
   await waitForResults();
   expect(await worker.stop('SIGTERM')).toMatchObject({ code: 0 });
 }, 30_000);
+
+test('two workers end the incident of a monitor that is paused while they run', async () => {
+  const { id: monitorId } = await db.monitor.findFirstOrThrow();
+  const openedAt = new Date(Date.now() - 60_000);
+  // Only this one is checked, and its site hangs, so no result can change it.
+  await db.monitor.updateMany({
+    where: { id: { not: monitorId } },
+    data: { isActive: false },
+  });
+  siteHangs = true;
+  await db.incident.create({ data: { monitorId, openedAt, cause: 'timeout' } });
+  await db.monitorState.create({
+    data: { monitorId, status: 'down', lastScheduledAt: openedAt },
+  });
+  const env = { DATABASE_URL: postgresUrl, REDIS_URL: redisUrl };
+  const both = [startWorker(env), startWorker(env)];
+  await vi.waitFor(
+    () => {
+      for (const worker of both) {
+        expect(worker.output()).toContain('Worker started.');
+      }
+    },
+    { timeout: 10_000 },
+  );
+
+  await db.monitor.update({
+    where: { id: monitorId },
+    data: { isActive: false },
+  });
+
+  await vi.waitFor(async () => expect(await db.monitorState.count()).toBe(0), {
+    timeout: 15_000,
+    interval: 100,
+  });
+  expect(await db.incident.findMany()).toMatchObject([
+    { monitorId, closeReason: 'paused' },
+  ]);
+  const stopped = await Promise.all(both.map((w) => w.stop('SIGTERM')));
+  expect(stopped.map(({ code }) => code)).toEqual([0, 0]);
+  for (const worker of both) expect(worker.output()).not.toMatch(FAILURE);
+}, 40_000);
