@@ -2,10 +2,9 @@
 
 Real-time, latency-aware uptime monitoring with public status pages.
 
-**Status: early development.** Three parts work so far: the database, a probe
-that checks one site and times each stage, and a scheduler that queues a job
-whenever a monitor is due. Nothing runs those jobs yet, so no site is checked
-automatically and no results are saved.
+**Status: early development.** Vitals checks sites on a schedule and saves the
+results. There is no API, dashboard or alert yet, so monitors have to be added
+directly in the database.
 
 ## What you need
 
@@ -74,10 +73,10 @@ are in [`benchmarks/results`](benchmarks/results).
 ## Scheduler
 
 ```bash
-npm run worker  # starts the scheduler; stop it with Ctrl+C
+npm run worker  # starts the scheduler and the checks; stop it with Ctrl+C
 ```
 
-The worker keeps every active monitor in a Redis sorted set, scored by its
+The scheduler keeps every active monitor in a Redis sorted set, scored by its
 next run. Every 250 ms it takes the ones that are due and adds a BullMQ job for
 each. Once a minute it logs how many runs were queued, busy, pending and late.
 
@@ -88,14 +87,12 @@ each. Once a minute it logs how many runs were queued, busy, pending and late.
   data, the schedule is rebuilt from Postgres.
 - Before it schedules anything, it makes sure today's partition exists.
 
-**Nothing runs the jobs yet.** Until the check workers planned for module M5
-exist, each monitor gets one job and its later runs are skipped as busy.
-
 ### Known limits
 
 - After a crash, a run can in rare cases get a second job. BullMQ ignores a
   repeated job ID only while the first job is still stored, which is about 5
-  minutes after it finishes.
+  minutes after it finishes. If the first job saved a result, the second one
+  finds it and doesn't check the site again.
 - A monitor has at most one unfinished job. Its other runs are skipped until
   that job finishes, or for about 5 minutes if the job is stuck.
 - A run that is more than 5 seconds late, for example after downtime, is
@@ -108,7 +105,8 @@ Both tests used 10,000 monitors with a 60-second interval, and a dummy worker
 that finishes every job at once.
 
 **Scheduled to queued:** the time from `scheduled_at` until Redis stored the
-job. It is not the start of a check, because no checks ran.
+job. It is not the start of a check, because no checks ran. For that, see
+"Scheduled to started" under [Check workers](#check-workers).
 
 | Run        | p50  | p99   | Max    | Runs queued      |
 | ---------- | ---- | ----- | ------ | ---------------- |
@@ -137,6 +135,102 @@ npm run bench:redis-emptied  # 2 to 3 minutes
 
 Both use their own databases, `vitals_bench` and Redis database 14, and clear
 them afterwards.
+
+## Check workers
+
+`npm run worker` also runs the queued checks, up to 50 at a time. You can start
+it several times to share the work. For each job, the worker:
+
+1. reads the monitor again, and skips the check if it was paused or deleted, or
+   if this run already has a result
+2. takes one of the 5 slots of the site's host, which all workers share; if none
+   is free, the job goes back to the queue for 1 to 2 seconds
+3. runs the probe once; a site that is down is a result too
+4. saves one row, with the time the check was scheduled for
+5. publishes that row as JSON on the Redis channel `vitals:results`
+
+**If a worker dies,** BullMQ gives its jobs to another worker once their locks
+run out. A check that was cut off then starts again, so after a crash a check can
+start twice. It is saved once, because the primary key is the monitor and the
+scheduled time.
+
+**When you stop a worker,** running checks get 5 seconds to finish. The rest go
+back to the queue for another worker.
+
+Two optional settings in `.env`:
+
+| Setting             | Default | Meaning                                         |
+| ------------------- | ------- | ----------------------------------------------- |
+| `CHECK_CONCURRENCY` | 50      | Most checks at once per worker; 0 only schedules |
+| `LOG_CHECKS`        | off     | `1` logs the ID of each run before its probe    |
+
+### Known limits
+
+- **Skipped runs leave gaps.** A run gets no row if its monitor is still busy
+  with an earlier one, if it is queued more than 5 seconds late, or if it is
+  checked too late: after one interval, but at least 2 minutes. The log counts
+  these runs once a minute.
+- **A result is lost if Postgres is down for too long.** The worker tries to save
+  it for 30 seconds, then gives up and logs an error.
+- **A result may not be published.** If Redis doesn't answer, the row is saved
+  but the message is lost. In rare cases the same row is published twice.
+- **A job fails for good if it loses its worker four times.** Its run then has no
+  row.
+- **Redirects to another host don't count** towards that host's limit of 5.
+- **Private addresses aren't blocked yet.** See the warning under
+  [Probe](#probe).
+
+### Measured
+
+Each benchmark was **one run on a laptop against local fake sites**. All workers,
+the fake sites, Postgres and Redis shared that laptop. There were 10,000 monitors
+with a 60-second interval and 4 workers. That is a load of 10,000 checks a
+minute, not the most that Vitals can do, which hasn't been measured.
+
+**Duplicates: zero duplicates in a 1-hour run with 4 workers.** A duplicate is a
+run whose probe started more than once. No worker was killed in this run.
+
+|                                        |                    |
+| -------------------------------------- | ------------------ |
+| Checks due in the hour, and saved      | 600,000 of 600,000 |
+| Probes started, with the warm-up       | 611,836            |
+| Requests counted by the fake sites     | 611,836            |
+| Rows saved                             | 611,836            |
+| Most checks at once, in all 4 workers  | 194                |
+
+**Scheduled to started, in the same run:** the time from `scheduled_at` until the
+check began. This is a different measurement from "scheduled to queued" above.
+
+| p50   | p99    | Max    |
+| ----- | ------ | ------ |
+| 51 ms | 109 ms | 723 ms |
+
+**Killed workers:** one of the 4 workers was killed with `SIGKILL` while it had
+checks running, three times in one run.
+
+| Kill | Checks cut off | All saved after |
+| ---- | -------------- | --------------- |
+| 1    | 6              | 18.8 s          |
+| 2    | 5              | 20.0 s          |
+| 3    | 7              | 20.0 s          |
+
+None of the 18 checks was lost. All 18 started twice and were saved once, and no
+other check started twice. These are the times of three kills, not a guarantee:
+if another worker finds the jobs later, recovery takes longer.
+
+Conditions: Intel Core Ultra 5 125H, 7.5 GB of memory for WSL2, Node 26.15.1,
+Redis 8.12.2 in Docker, plugged in, with Docker and VS Code running. Most fake
+sites answered after 50 ms, some after 3 seconds, and some with an HTTP 500. The
+full results are in [`benchmarks/results`](benchmarks/results).
+
+```bash
+npm run bench:checks                  # a little over an hour
+npm run bench:checks -- --minutes 10  # a shorter trial, not saved in results
+npm run bench:kill                    # about 3 minutes
+```
+
+They use the same separate databases as the scheduler benchmarks, and clear them
+afterwards.
 
 ## Probe
 
@@ -189,9 +283,9 @@ docker compose down -v  # also deletes the database, for good
 | Folder            | Purpose                                                             |
 | ----------------- | ------------------------------------------------------------------- |
 | `apps/api`        | Planned: REST API, sign-in and live updates                         |
-| `apps/worker`     | Queues a job when a monitor is due; planned: runs the checks        |
+| `apps/worker`     | Schedules the checks, runs them, and saves and publishes results    |
 | `apps/web`        | Planned: dashboard and public status pages                          |
 | `packages/probe`  | Checks one site and times each stage (DNS, TCP, TLS, HTTP)          |
 | `packages/alerts` | Planned: decides when a site is down and when to alert              |
 | `packages/db`     | Database schema, migrations, client and partition job               |
-| `benchmarks`      | Partition and scheduler benchmarks, and their saved results         |
+| `benchmarks`      | Partition, scheduler and worker benchmarks, and their results       |
