@@ -3,6 +3,7 @@ import { afterAll, beforeAll, beforeEach, expect, test } from 'vitest';
 import { resetDatabase } from '../../../packages/db/test/reset.ts';
 import { testTarget } from '../../../packages/db/test/test-url.ts';
 import { applyResults } from './apply-results.ts';
+import { CANCELLED } from './notifications.ts';
 import { forgetPaused } from './paused.ts';
 
 const url = testTarget().url;
@@ -19,7 +20,9 @@ beforeAll(async () => {
 
 beforeEach(async () => {
   await resetDatabase(db);
-  await db.user.create({ data: { githubId: 1n, login: 'uday' } });
+  await db.user.create({
+    data: { githubId: 1n, login: 'uday', telegramChatId: '42' },
+  });
 });
 
 afterAll(async () => {
@@ -51,7 +54,7 @@ async function fail(monitorId: number, seconds: number) {
       failureReason: 'tcp_timeout',
     },
   });
-  return applyResults(db, run);
+  return applyResults(db, run, { alertsOn: true });
 }
 
 /** A monitor whose site has been down since second 0. */
@@ -267,5 +270,32 @@ test('deleting a monitor during an outage leaves nothing behind', async () => {
   expect(await incidents()).toEqual([]);
   // Both of these may still be on their way.
   await expect(forgetPaused(db)).resolves.toBeUndefined();
-  expect(await applyResults(db, run)).toBeNull();
+  expect(await applyResults(db, run, { alertsOn: true })).toBeNull();
+});
+
+test('pausing cancels the unsent messages of that monitor only', async () => {
+  const paused = await addDownMonitor();
+  const active = await addDownMonitor();
+  await setActive(paused, false);
+
+  await forgetPaused(db);
+
+  expect(
+    await db.notification.findMany({ orderBy: { id: 'asc' } }),
+  ).toMatchObject([
+    { sentAt: null, failedAt: expect.any(Date) as Date, lastError: CANCELLED },
+    { sentAt: null, failedAt: null, lastError: null },
+  ]);
+  expect(await states()).toMatchObject([{ monitorId: active }]);
+});
+
+test('pausing does not change a message that was sent', async () => {
+  const id = await addDownMonitor();
+  await db.notification.updateMany({ data: { sentAt: at(10) } });
+  const before = await db.notification.findMany();
+  await setActive(id, false);
+
+  await forgetPaused(db);
+
+  expect(await db.notification.findMany()).toEqual(before);
 });

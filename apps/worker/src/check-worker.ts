@@ -69,6 +69,8 @@ export interface CheckPartsOptions {
   redis: Redis;
   queue: CheckQueue;
   isOnline: () => Promise<boolean>;
+  /** False without a bot token. */
+  alertsOn: boolean;
   log: Log;
   onProbe?: (run: CheckRun) => void;
 }
@@ -79,6 +81,7 @@ export function createCheckParts({
   redis,
   queue,
   isOnline,
+  alertsOn,
   log,
   onProbe = () => {},
 }: CheckPartsOptions): CheckParts {
@@ -88,7 +91,7 @@ export function createCheckParts({
     isOnline,
     save: (run, result) => saveResult(db, run, result),
     publish: (row) => publishResult(redis, row),
-    apply: (run) => applyResults(db, run),
+    apply: (run) => applyResults(db, run, { alertsOn }),
     queueRecheck: (run) => addRecheck(queue, run),
     hosts: new HostLimit(redis),
     onProbe,

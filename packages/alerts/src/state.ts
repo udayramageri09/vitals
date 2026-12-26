@@ -7,7 +7,7 @@ const MAX_FAILURE_GAP_MS = 2 * MINUTE_MS;
 /** An outage this soon after the last one ended means the site is flapping. */
 const FLAPPING_WINDOW_MS = 30 * MINUTE_MS;
 /** How long a flapping site must stay up before it counts as recovered. */
-const FLAPPING_RECOVERY_MS = 10 * MINUTE_MS;
+export const FLAPPING_RECOVERY_MS = 10 * MINUTE_MS;
 
 export type Status = 'up' | 'suspect' | 'down' | 'recovering';
 

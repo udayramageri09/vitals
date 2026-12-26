@@ -127,6 +127,7 @@ function startWorker({
       redis,
       queue,
       isOnline: () => Promise.resolve(true),
+      alertsOn: false,
       log,
       onProbe: (run) => probed.push(runId(run)),
     }),

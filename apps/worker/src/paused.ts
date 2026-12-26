@@ -1,5 +1,6 @@
 import type { Db } from '@vitals/db';
 import { describeError, startLoop, type Log, type Loop } from './loop.ts';
+import { cancelMessages } from './notifications.ts';
 import { lockMonitor, TRANSACTION_WAIT_MS } from './monitor-lock.ts';
 
 /** An incident ends within about this long after its monitor is paused. */
@@ -20,9 +21,10 @@ export function startPausedLoop(db: Db, log: Log): Loop {
 }
 
 /**
- * Closes the open incidents of paused monitors and deletes their states, so they
- * start again from nothing once they are resumed. If a monitor can't be handled,
- * the others still are. Then this throws, and the next call tries again.
+ * Closes the open incidents of paused monitors, cancels their unsent messages and
+ * deletes their states, so they start again from nothing once they are resumed.
+ * If a monitor can't be handled, the others still are. Then this throws, and the
+ * next call tries again.
  */
 export async function forgetPaused(
   db: Db,
@@ -66,6 +68,8 @@ function forget(db: Db, monitorId: number, waitMs: number): Promise<void> {
         UPDATE incidents
         SET closed_at = GREATEST(opened_at, now()), close_reason = 'paused'
         WHERE monitor_id = ${monitorId} AND closed_at IS NULL`;
+      // Or an old alert could arrive hours later, if Telegram is down now.
+      await cancelMessages(tx, monitorId);
       await tx.monitorState.deleteMany({ where: { monitorId } });
     },
     { maxWait: waitMs, timeout: waitMs },

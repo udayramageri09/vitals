@@ -17,6 +17,7 @@ import { resetDatabase } from '../../../packages/db/test/reset.ts';
 import { testTarget } from '../../../packages/db/test/test-url.ts';
 import { startHttpServer } from '../../../packages/probe/test/http-server.ts';
 import { dropPartitions, listPartitions } from '../test/partitions.ts';
+import { FAKE_TOKEN, reply, startFakeTelegram } from '../test/fake-telegram.ts';
 import { createProxy } from '../test/proxy.ts';
 import { checkTestRedisUrl } from '../test/redis-url.ts';
 import { connectTestRedis, resetRedis } from '../test/redis.ts';
@@ -103,6 +104,7 @@ function startWorker(env: {
   LOG_CHECKS?: string;
   ONLINE_CHECK_URLS?: string;
   TELEGRAM_BOT_TOKEN?: string;
+  TELEGRAM_API_URL?: string;
 }) {
   const worker = spawn(
     process.execPath,
@@ -545,6 +547,7 @@ test('reports a bot token with a wrong format without showing it', async () => {
     DATABASE_URL: postgresUrl,
     REDIS_URL: redisUrl,
     TELEGRAM_BOT_TOKEN: '123456789:made-up-but-too-short',
+    TELEGRAM_API_URL: 'http://127.0.0.1:1',
   });
 
   expect(await worker.exitCode()).toBe(1);
@@ -554,3 +557,182 @@ test('reports a bot token with a wrong format without showing it', async () => {
     ),
   );
 }, 15_000);
+
+/** Stores a "down" message for an open incident of the first monitor. */
+async function addMessage(): Promise<void> {
+  const { id: monitorId } = await db.monitor.findFirstOrThrow();
+  await db.incident.create({
+    data: {
+      monitorId,
+      openedAt: new Date(),
+      cause: 'tcp_timeout',
+      notifications: {
+        create: { kind: 'down', chatId: '42', text: 'DOWN: x' },
+      },
+    },
+  });
+}
+
+test('killed after Telegram accepted a message, but before that is saved: it is sent twice', async () => {
+  const telegram = await startFakeTelegram();
+  const accept = telegram.answer;
+  const env = {
+    DATABASE_URL: postgresUrl,
+    REDIS_URL: redisUrl,
+    TELEGRAM_BOT_TOKEN: FAKE_TOKEN,
+    TELEGRAM_API_URL: telegram.apiUrl,
+  };
+  const release = Promise.withResolvers<void>();
+  let holder: Promise<void> | undefined;
+  try {
+    await addMessage();
+    // Telegram accepts it, but by then the test holds the message's row. So
+    // the worker knows that it was sent, and can't save it.
+    telegram.answer = (response, request) => {
+      const locked = Promise.withResolvers<void>();
+      holder = db.$transaction(
+        async (tx) => {
+          await tx.$queryRaw`SELECT id FROM notifications FOR UPDATE`;
+          locked.resolve();
+          await release.promise;
+        },
+        { timeout: 30_000 },
+      );
+      void locked.promise.then(() => accept(response, request));
+    };
+    const killed = startWorker(env);
+    await waitForBlocked(1);
+    await killed.stop('SIGKILL');
+    // Postgres doesn't notice that the worker is gone while its update waits
+    // for the lock, and would still run it. So the test ends that session.
+    await db.$queryRaw`
+      SELECT pg_terminate_backend(pid) FROM pg_stat_activity
+      WHERE datname = current_database()
+        AND cardinality(pg_blocking_pids(pid)) > 0`;
+    await waitForBlocked(0);
+    release.resolve();
+    await holder;
+    telegram.answer = accept;
+
+    const [message] = await db.notification.findMany();
+    expect(message).toMatchObject({ attempts: 1, sentAt: null });
+    expect(telegram.requests).toHaveLength(1);
+    // Nobody else takes it for a minute. The test doesn't wait that long.
+    const claimedFor = message!.nextAttemptAt.getTime() - Date.now();
+    expect(claimedFor).toBeGreaterThan(30_000);
+    await db.notification.updateMany({ data: { nextAttemptAt: new Date() } });
+
+    const other = startWorker(env);
+    await vi.waitFor(
+      async () =>
+        expect(await db.notification.findMany()).toMatchObject([
+          { attempts: 2, sentAt: expect.any(Date) as Date },
+        ]),
+      { timeout: 10_000, interval: 50 },
+    );
+    expect(telegram.requests).toHaveLength(2);
+    expect(telegram.requests[1]).toEqual(telegram.requests[0]);
+    expect(killed.output() + other.output()).not.toContain(FAKE_TOKEN);
+    expect(await other.stop('SIGTERM')).toMatchObject({ code: 0 });
+  } finally {
+    release.resolve();
+    telegram.close();
+  }
+}, 40_000);
+
+test('a token that Telegram rejects does not stop checks and incidents', async () => {
+  const telegram = await startFakeTelegram();
+  telegram.answer = reply(401, { ok: false, description: FAKE_TOKEN });
+  try {
+    await db.user.updateMany({ data: { telegramChatId: '42' } });
+    // Every monitor has failed once. The next check says 500.
+    const site = await startHttpServer((_request, response) => {
+      response.writeHead(500).end();
+    });
+    ownSites.push(site);
+    await db.monitor.updateMany({
+      data: { target: `http://127.0.0.1:${site.port}/` },
+    });
+    const since = new Date(Date.now() - 1000);
+    await db.monitorState.createMany({
+      data: (await db.monitor.findMany()).map(({ id }) => ({
+        monitorId: id,
+        status: 'suspect' as const,
+        since,
+        reason: 'http_status',
+        lastScheduledAt: since,
+      })),
+    });
+    const worker = startWorker({
+      DATABASE_URL: postgresUrl,
+      REDIS_URL: redisUrl,
+      TELEGRAM_BOT_TOKEN: FAKE_TOKEN,
+      TELEGRAM_API_URL: telegram.apiUrl,
+    });
+
+    await vi.waitFor(() => expect(telegram.requests).not.toHaveLength(0), {
+      timeout: 15_000,
+    });
+    // It goes on: more results, more incidents, and all their messages wait.
+    const before = await db.incident.count();
+    await waitForResults();
+    await vi.waitFor(async () =>
+      expect(await db.incident.count()).toBeGreaterThan(before),
+    );
+    expect(await db.notification.count({ where: { sentAt: null } })).toBe(
+      await db.incident.count(),
+    );
+    expect(await db.notification.count({ where: { failedAt: null } })).toBe(
+      await db.incident.count(),
+    );
+    expect(worker.output()).toContain(
+      "Alerts can't be sent, trying again: Telegram does not know this bot token (HTTP 401)",
+    );
+    expect(worker.output()).not.toContain(FAKE_TOKEN);
+    expect(await worker.stop('SIGTERM')).toMatchObject({ code: 0 });
+  } finally {
+    telegram.close();
+  }
+}, 40_000);
+
+test('stopping lets a message finish that is being sent', async () => {
+  const telegram = await startFakeTelegram();
+  const accept = telegram.answer;
+  telegram.answer = (response, request) =>
+    setTimeout(() => accept(response, request), 2000);
+  try {
+    await addMessage();
+    const worker = startWorker({
+      DATABASE_URL: postgresUrl,
+      REDIS_URL: redisUrl,
+      TELEGRAM_BOT_TOKEN: FAKE_TOKEN,
+      TELEGRAM_API_URL: telegram.apiUrl,
+    });
+    await vi.waitFor(() => expect(telegram.requests).toHaveLength(1), {
+      timeout: 10_000,
+    });
+
+    const { code, ms } = await worker.stop('SIGTERM');
+
+    expect(code).toBe(0);
+    expect(ms).toBeLessThan(10_000);
+    expect(await db.notification.findMany()).toMatchObject([
+      { attempts: 1, sentAt: expect.any(Date) as Date },
+    ]);
+  } finally {
+    telegram.close();
+  }
+}, 30_000);
+
+test('without a bot token it says that alerts are off', async () => {
+  await addMessage();
+  const worker = startWorker({
+    DATABASE_URL: postgresUrl,
+    REDIS_URL: redisUrl,
+  });
+  await waitForResults();
+
+  expect(worker.output()).toContain('so alerts are off.');
+  expect(await db.notification.findMany()).toMatchObject([{ attempts: 0 }]);
+  expect(await worker.stop('SIGTERM')).toMatchObject({ code: 0 });
+}, 20_000);

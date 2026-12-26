@@ -1,6 +1,7 @@
 import { createDb, maintainPartitions } from '@vitals/db';
 import { probe } from '@vitals/probe';
 import { Redis } from 'ioredis';
+import { startAlertSender } from './alert-sender.ts';
 import { createCheckParts, startCheckWorker } from './check-worker.ts';
 import { readConfig, type Config } from './config.ts';
 import { DueSet, runId } from './due-set.ts';
@@ -11,6 +12,7 @@ import { startPartitionJob } from './partition-job.ts';
 import { createCheckQueue } from './queue.ts';
 import { startScheduler } from './scheduler.ts';
 import { loadActiveMonitors } from './sync.ts';
+import { createTelegram } from './telegram.ts';
 
 /** The longest a shutdown may take. After it, the process just ends. */
 const SHUTDOWN_MS = 10_000;
@@ -82,6 +84,7 @@ const checks =
           redis,
           queue,
           isOnline,
+          alertsOn: config.telegram !== null,
           log: console,
           onProbe(run) {
             if (!config.logChecks) return;
@@ -95,6 +98,14 @@ const checks =
 if (checks) void isOnline();
 
 const paused = startPausedLoop(db, console);
+const alerts = config.telegram
+  ? startAlertSender({
+      db,
+      telegram: createTelegram(config.telegram),
+      log: console,
+    })
+  : null;
+if (!alerts) console.log('TELEGRAM_BOT_TOKEN is not set, so alerts are off.');
 
 let stopping = false;
 for (const signal of ['SIGTERM', 'SIGINT'] as const) {
@@ -118,6 +129,7 @@ async function stop(): Promise<void> {
       scheduler.stop(),
       partitions.stop(),
       paused.stop(),
+      alerts?.stop(),
       checks?.stop(),
     ]);
     await queue.close();

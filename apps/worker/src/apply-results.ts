@@ -11,6 +11,7 @@ import {
   TRANSACTION_WAIT_MS,
   type Transaction,
 } from './monitor-lock.ts';
+import { saveDown, saveUp } from './notifications.ts';
 
 /**
  * Most results applied at once. Normally there is one. More are left only if
@@ -18,9 +19,16 @@ import {
  */
 const MAX_RESULTS = 1000;
 
+export interface ApplyOptions {
+  /** False without a bot token. Then no messages are stored. */
+  alertsOn: boolean;
+  waitMs?: number;
+}
+
 /**
  * Updates a monitor's state from every saved result that is newer than the last
- * one applied, and opens or closes its incident. All of it is saved, or nothing.
+ * one applied, opens or closes its incident, and stores the message about it. All
+ * of it is saved, or nothing.
  * Safe to repeat: a result that was applied before changes nothing.
  *
  * Returns the state it is in now, or null if the monitor is paused or deleted.
@@ -29,7 +37,7 @@ const MAX_RESULTS = 1000;
 export function applyResults(
   db: Db,
   { monitorId, scheduledAt }: Run,
-  { waitMs = TRANSACTION_WAIT_MS } = {},
+  { alertsOn, waitMs = TRANSACTION_WAIT_MS }: ApplyOptions,
 ): Promise<AlertState | null> {
   return db.$transaction(
     async (tx) => {
@@ -57,7 +65,9 @@ export function applyResults(
       for (const result of results) {
         const next = step(state, result);
         state = next.state;
-        if (next.event) await saveEvent(tx, monitorId, next.event);
+        if (next.event) {
+          await saveEvent(tx, monitorId, next.event, alertsOn);
+        }
       }
       const { lastScheduledAt } = state;
       if (results.length > 0 && lastScheduledAt) {
@@ -78,17 +88,27 @@ async function saveEvent(
   tx: Transaction,
   monitorId: number,
   event: AlertEvent,
+  alertsOn: boolean,
 ): Promise<void> {
   if (event.type === 'opened') {
-    const { openedAt, cause } = event;
-    await tx.incident.create({ data: { monitorId, openedAt, cause } });
+    const { openedAt, cause, flapping } = event;
+    const { id } = await tx.incident.create({
+      data: { monitorId, openedAt, cause },
+    });
+    if (alertsOn) {
+      await saveDown(tx, monitorId, { id, openedAt, cause, flapping });
+    }
     return;
   }
   // A check that started late can have an earlier start than the one before
   // it, and an incident can't end before it began.
-  await tx.$executeRaw`
+  const [incident] = await tx.$queryRaw<
+    { id: number; openedAt: Date; closedAt: Date }[]
+  >`
     UPDATE incidents
     SET closed_at = GREATEST(opened_at, ${event.closedAt}),
       close_reason = 'recovered'
-    WHERE monitor_id = ${monitorId} AND closed_at IS NULL`;
+    WHERE monitor_id = ${monitorId} AND closed_at IS NULL
+    RETURNING id, opened_at AS "openedAt", closed_at AS "closedAt"`;
+  if (alertsOn && incident) await saveUp(tx, monitorId, incident);
 }

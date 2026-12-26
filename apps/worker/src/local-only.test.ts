@@ -17,6 +17,17 @@ test('a worker with the default sites is not started', () => {
   }
 });
 
+test('a worker with a token needs a local Telegram', () => {
+  const settings = {
+    ...urls,
+    ONLINE_CHECK_URLS: 'http://127.0.0.1:1/',
+    TELEGRAM_BOT_TOKEN: 'x',
+  };
+  expect(() => workerEnv(settings)).toThrow('api.telegram.org');
+  const TELEGRAM_API_URL = 'http://127.0.0.1:1';
+  expect(() => workerEnv({ ...settings, TELEGRAM_API_URL })).not.toThrow();
+});
+
 test('a worker with a local site is started', () => {
   const ONLINE_CHECK_URLS = 'http://127.0.0.1:1/';
   expect(workerEnv({ ...urls, ONLINE_CHECK_URLS })).toMatchObject({

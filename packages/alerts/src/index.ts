@@ -1,4 +1,11 @@
 export {
+  downMessage,
+  upMessage,
+  type Closed,
+  type Opened,
+  type Site,
+} from './message.ts';
+export {
   INITIAL_STATE,
   recheckAt,
   step,

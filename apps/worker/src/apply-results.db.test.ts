@@ -4,6 +4,7 @@ import { resetDatabase } from '../../../packages/db/test/reset.ts';
 import { testTarget } from '../../../packages/db/test/test-url.ts';
 import { applyResults } from './apply-results.ts';
 import { isConnectionError } from './db-errors.ts';
+import { CANCELLED } from './notifications.ts';
 
 const url = testTarget().url;
 const db = createDb(url);
@@ -11,6 +12,8 @@ const otherDb = createDb(url);
 const at = (seconds: number) =>
   new Date(Date.parse('2026-01-01T10:00:00Z') + seconds * 1000);
 let monitorId: number;
+/** As with a bot token. */
+let alertsOn = true;
 
 beforeAll(async () => {
   await db.$executeRaw`
@@ -19,13 +22,16 @@ beforeAll(async () => {
 });
 
 beforeEach(async () => {
+  alertsOn = true;
   await resetDatabase(db);
   const monitor = await db.monitor.create({
     data: {
       name: 'Example',
       type: 'http',
       target: 'http://127.0.0.1:1/',
-      user: { create: { githubId: 1n, login: 'uday' } },
+      user: {
+        create: { githubId: 1n, login: 'uday', telegramChatId: '42' },
+      },
     },
   });
   monitorId = monitor.id;
@@ -52,7 +58,7 @@ async function save(seconds: number, failureReason: string | null = null) {
 }
 /** What a worker does: save, then apply. */
 const check = async (seconds: number, failureReason?: string) =>
-  applyResults(db, await save(seconds, failureReason));
+  applyResults(db, await save(seconds, failureReason), { alertsOn });
 
 const incidents = () => db.incident.findMany({ orderBy: { id: 'asc' } });
 const states = () => db.monitorState.findMany();
@@ -152,7 +158,11 @@ test('applying the same run again changes nothing', async () => {
   const state = await check(5, 'tcp_timeout');
   const before = [await states(), await incidents()];
 
-  const again = await applyResults(db, { monitorId, scheduledAt: at(5) });
+  const again = await applyResults(
+    db,
+    { monitorId, scheduledAt: at(5) },
+    { alertsOn },
+  );
 
   expect(again).toEqual(state);
   expect([await states(), await incidents()]).toEqual(before);
@@ -195,8 +205,8 @@ test('two workers at once open one incident', async () => {
   const release = await lockMonitor();
   // Two clients, so these are two sessions, as in two workers.
   const both = Promise.all([
-    applyResults(db, runs[0]!),
-    applyResults(otherDb, runs[1]!),
+    applyResults(db, runs[0]!, { alertsOn }),
+    applyResults(otherDb, runs[1]!, { alertsOn }),
   ]);
   await expect
     .poll(
@@ -228,7 +238,7 @@ test('if the lock takes too long nothing changes, and it can be tried again', as
   const before = await states();
   const run = await save(5, 'tcp_timeout');
   const release = await lockMonitor();
-  const waiting = applyResults(otherDb, run, { waitMs: 200 }).catch(
+  const waiting = applyResults(otherDb, run, { alertsOn, waitMs: 200 }).catch(
     (error: unknown) => error,
   );
   await new Promise((resolve) => setTimeout(resolve, 400));
@@ -236,7 +246,9 @@ test('if the lock takes too long nothing changes, and it can be tried again', as
 
   expect(isConnectionError(await waiting)).toBe(true);
   expect([await states(), await incidents()]).toEqual([before, []]);
-  expect(await applyResults(db, run)).toMatchObject({ status: 'down' });
+  expect(await applyResults(db, run, { alertsOn })).toMatchObject({
+    status: 'down',
+  });
   expect(await incidents()).toHaveLength(1);
 });
 
@@ -273,5 +285,124 @@ test('a deleted monitor is not an error', async () => {
   const run = await save(0, 'tcp_timeout');
   await db.monitor.delete({ where: { id: monitorId } });
 
-  expect(await applyResults(db, run)).toBeNull();
+  expect(await applyResults(db, run, { alertsOn })).toBeNull();
+});
+
+const messages = () => db.notification.findMany({ orderBy: { id: 'asc' } });
+
+/** An outage from second 0 to 30. */
+async function wholeOutage() {
+  for (const seconds of [0, 5]) await check(seconds, 'tcp_timeout');
+  for (const seconds of [30, 35]) await check(seconds);
+}
+
+test('an outage stores one message when it opens and one when it closes', async () => {
+  await check(0, 'tcp_timeout');
+  expect(await messages()).toEqual([]);
+  await check(5, 'tcp_timeout');
+  await check(10, 'http_status');
+  expect(await messages()).toMatchObject([{ kind: 'down' }]);
+  await check(30);
+  await check(35);
+  await check(60);
+
+  const [incident] = await incidents();
+  expect(await messages()).toMatchObject([
+    {
+      incidentId: incident!.id,
+      kind: 'down',
+      chatId: '42',
+      text:
+        'DOWN: Example (127.0.0.1)\nReason: connecting took too long\n' +
+        'Since: 2026-01-01 10:00:00 UTC',
+      attempts: 0,
+      sentAt: null,
+      failedAt: null,
+    },
+    {
+      incidentId: incident!.id,
+      kind: 'up',
+      chatId: '42',
+      text:
+        'BACK UP: Example (127.0.0.1)\nThe outage lasted 30 s.\n' +
+        'From: 2026-01-01 10:00:00 UTC\nTo: 2026-01-01 10:00:30 UTC',
+    },
+  ]);
+});
+
+test('a blip stores no message', async () => {
+  await check(0, 'tcp_timeout');
+  await check(5);
+
+  expect(await messages()).toEqual([]);
+});
+
+test('a second outage soon after says that the site is flapping', async () => {
+  await wholeOutage();
+  for (const seconds of [60, 65]) await check(seconds, 'tcp_timeout');
+
+  const texts = (await messages()).map(({ text }) => text.split(':')[0]);
+  expect(texts).toEqual(['DOWN', 'BACK UP', 'DOWN AGAIN']);
+});
+
+test('without a bot token, incidents are saved but no messages', async () => {
+  alertsOn = false;
+  await wholeOutage();
+
+  expect(await incidents()).toMatchObject([{ closeReason: 'recovered' }]);
+  expect(await messages()).toEqual([]);
+});
+
+test('without a linked chat, incidents are saved but no messages', async () => {
+  await db.user.updateMany({ data: { telegramChatId: null } });
+  await wholeOutage();
+
+  expect(await incidents()).toMatchObject([{ closeReason: 'recovered' }]);
+  expect(await messages()).toEqual([]);
+});
+
+test('no "back up" if there was no "down" message', async () => {
+  await db.user.updateMany({ data: { telegramChatId: null } });
+  for (const seconds of [0, 5]) await check(seconds, 'tcp_timeout');
+  // The chat is linked during the outage.
+  await db.user.updateMany({ data: { telegramChatId: '42' } });
+  for (const seconds of [30, 35]) await check(seconds);
+
+  expect(await messages()).toEqual([]);
+});
+
+test.each([
+  ['was cancelled', CANCELLED, 1],
+  ['was given up', 'not sent within 24 hours', 2],
+])('if the "down" message %s', async (_name, lastError, count) => {
+  for (const seconds of [0, 5]) await check(seconds, 'tcp_timeout');
+  await db.notification.updateMany({ data: { failedAt: at(10), lastError } });
+  for (const seconds of [30, 35]) await check(seconds);
+
+  expect(await messages()).toHaveLength(count);
+});
+
+test('if the message can not be saved, neither is the incident', async () => {
+  await check(0, 'tcp_timeout');
+  const before = await states();
+  await db.$executeRaw`
+    ALTER TABLE notifications ADD CONSTRAINT test_refuse CHECK (chat_id <> '42')`;
+  try {
+    await expect(check(5, 'tcp_timeout')).rejects.toThrow('test_refuse');
+  } finally {
+    await db.$executeRaw`
+      ALTER TABLE notifications DROP CONSTRAINT test_refuse`;
+  }
+
+  expect(await incidents()).toEqual([]);
+  expect(await states()).toEqual(before);
+});
+
+test('a very long monitor name fits in a message', async () => {
+  await db.monitor.updateMany({ data: { name: '😀'.repeat(50_000) } });
+  await wholeOutage();
+
+  const texts = (await messages()).map(({ text }) => text);
+  expect(texts).toHaveLength(2);
+  for (const text of texts) expect(text.length).toBeLessThan(4096);
 });
