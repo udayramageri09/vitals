@@ -1,0 +1,204 @@
+import type { Db } from '@vitals/db';
+import { probe } from '@vitals/probe';
+import { DelayedError, isNotConnectionError, Worker, type Job } from 'bullmq';
+import type { Redis } from 'ioredis';
+import { runCheck, type CheckParts, type Outcome } from './check.ts';
+import type { Run } from './due-set.ts';
+import { HostLimit } from './host-limit.ts';
+import { describeError, type Log } from './loop.ts';
+import { publishResult } from './publish.ts';
+import { CHECK_QUEUE, type CheckJob } from './queue.ts';
+import { readCheck, saveResult } from './results.ts';
+import { TimeLimitError } from './time-limit.ts';
+
+const SUMMARY_MS = 60_000;
+const DATABASE_RETRY_MS = 5000;
+/** Why a check is stopped when the worker shuts down. */
+const GIVE_BACK = new Error('The worker is stopping.');
+
+const DEFAULT_TIMES = {
+  /** If a worker dies, its jobs are free for others after this long. */
+  lockMs: 15_000,
+  /** How often to look for the jobs of dead workers. */
+  stalledMs: 10_000,
+  /** The longest one job may take. The scheduler gives up on it at 5 min. */
+  jobMs: 90_000,
+  /** How long running checks may still take once the worker stops. */
+  graceMs: 5000,
+};
+
+export interface CheckWorkerOptions {
+  /** Needs maxRetriesPerRequest: null. The caller closes it. */
+  connection: Redis;
+  parts: CheckParts;
+  /** Most checks at once in this worker. */
+  concurrency: number;
+  log: Log;
+  /** Shorter times, for tests. */
+  times?: Partial<typeof DEFAULT_TIMES>;
+}
+
+export interface CheckWorker {
+  /** Takes no more jobs, and finishes or gives back the running ones. */
+  stop(): Promise<void>;
+  /** Only for tests, which need to break it. */
+  bullWorker: Worker<CheckJob, Outcome>;
+}
+
+/** The real parts of a check. */
+export function createCheckParts(
+  db: Db,
+  redis: Redis,
+  log: Log,
+  onProbe: (run: Run) => void = () => {},
+): CheckParts {
+  return {
+    read: (run) => readCheck(db, run),
+    probe,
+    save: (run, result) => saveResult(db, run, result),
+    publish: (row) => publishResult(redis, row),
+    hosts: new HostLimit(redis),
+    onProbe,
+    log,
+  };
+}
+
+/** Takes jobs from the queue and checks them, many at the same time. */
+export function startCheckWorker(options: CheckWorkerOptions): CheckWorker {
+  const { connection, parts, concurrency, log } = options;
+  const { lockMs, stalledMs, jobMs, graceMs } = {
+    ...DEFAULT_TIMES,
+    ...options.times,
+  };
+  const running = new Set<AbortController>();
+  let givingBack = false;
+  let counts = noCounts();
+
+  const worker = new Worker<CheckJob, Outcome>(CHECK_QUEUE, processJob, {
+    connection,
+    concurrency,
+    lockDuration: lockMs,
+    stalledInterval: stalledMs,
+    // As in createCheckQueue(): a failed check would break it for good.
+    skipVersionCheck: true,
+  });
+  worker.on('failed', (job, error) => {
+    counts.failed++;
+    log.error(`Check ${job?.id} failed: ${describeError(error)}`);
+  });
+  // For example, another worker has taken over a job. The scheduler already
+  // logs that Redis is down.
+  worker.on('error', (error) => {
+    if (isNotConnectionError(error)) {
+      log.error(`Check worker: ${describeError(error)}`);
+    }
+  });
+  const summary = setInterval(logSummary, SUMMARY_MS);
+
+  return {
+    bullWorker: worker,
+    async stop() {
+      const grace = setTimeout(() => {
+        givingBack = true;
+        for (const check of running) check.abort(GIVE_BACK);
+      }, graceMs);
+      try {
+        await worker.close();
+      } finally {
+        clearTimeout(grace);
+        clearInterval(summary);
+        logSummary();
+      }
+    },
+  };
+
+  async function processJob(
+    job: Job<CheckJob, Outcome>,
+    token?: string,
+  ): Promise<Outcome> {
+    const { monitorId, scheduledAt } = job.data;
+    const check = new AbortController();
+    if (givingBack) check.abort(GIVE_BACK);
+    const limit = setTimeout(
+      () =>
+        check.abort(new TimeLimitError(`not finished after ${jobMs / 1000} s`)),
+      jobMs,
+    );
+    running.add(check);
+    let outcome: Outcome;
+    try {
+      // The race ends the job even if a part of the check ignores the signal.
+      outcome = await Promise.race([
+        rejectOnAbort(check.signal),
+        runCheck(
+          { monitorId, scheduledAt: new Date(scheduledAt) },
+          parts,
+          check.signal,
+        ),
+      ]);
+    } catch (error) {
+      if (error !== GIVE_BACK) throw error;
+      counts.given_back++;
+      return await putBack(job, token, 0);
+    } finally {
+      clearTimeout(limit);
+      running.delete(check);
+    }
+
+    counts[outcome]++;
+    if (outcome === 'host_full') {
+      // Random, so jobs for the same host don't all come back together.
+      return await putBack(job, token, 1000 + Math.random() * 1000);
+    }
+    if (outcome === 'database_down') {
+      return await putBack(job, token, DATABASE_RETRY_MS);
+    }
+    return outcome;
+  }
+
+  /** Counts per outcome. A job that was put back is counted each time. */
+  function logSummary(): void {
+    const parts = Object.entries(counts).map(
+      ([name, count]) => `${count} ${name}`,
+    );
+    counts = noCounts();
+    log.info(`Checks since the last summary: ${parts.join(', ')}`);
+  }
+}
+
+/**
+ * Gives the job back to the queue, for any worker to take after `ms`. It stays
+ * the monitor's one unfinished job, and this doesn't count as a failure.
+ */
+async function putBack(
+  job: Job<CheckJob, Outcome>,
+  token: string | undefined,
+  ms: number,
+): Promise<never> {
+  await job.moveToDelayed(Date.now() + Math.round(ms), token);
+  // Tells BullMQ that the job has been moved, so it must not finish it.
+  throw new DelayedError();
+}
+
+function rejectOnAbort(signal: AbortSignal): Promise<never> {
+  return new Promise((_resolve, reject) => {
+    const fail = () => reject(signal.reason as Error);
+    if (signal.aborted) fail();
+    else signal.addEventListener('abort', fail, { once: true });
+  });
+}
+
+function noCounts() {
+  const counts: Record<Outcome | 'given_back' | 'failed', number> = {
+    saved: 0,
+    already_saved: 0,
+    deleted: 0,
+    paused: 0,
+    too_old: 0,
+    host_full: 0,
+    database_down: 0,
+    given_back: 0,
+    failed: 0,
+  };
+  return counts;
+}
