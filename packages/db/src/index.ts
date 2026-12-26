@@ -1,4 +1,5 @@
 export { createDb, type Db } from './client.ts';
+export type { CheckResult } from './generated/client.ts';
 export {
   maintainPartitions,
   type PartitionJobOptions,

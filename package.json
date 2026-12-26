@@ -27,6 +27,8 @@
     "bench:partitions": "node --env-file=.env benchmarks/partitions.ts",
     "bench:drift": "node --env-file=.env benchmarks/scheduler.ts",
     "bench:redis-emptied": "node --env-file=.env benchmarks/scheduler.ts --empty-redis",
+    "bench:checks": "node --env-file=.env benchmarks/checks.ts",
+    "bench:kill": "node --env-file=.env benchmarks/checks.ts --kill",
     "worker": "npm run start --workspace @vitals/worker",
     "lint": "eslint . --max-warnings 0 && prettier --check .",
     "format": "prettier --write .",

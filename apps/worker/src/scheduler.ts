@@ -2,6 +2,7 @@ import type { DueSet, ScheduledMonitor } from './due-set.ts';
 import { startLoop, type Log } from './loop.ts';
 import { queuePending, type CheckQueue } from './queue.ts';
 import { syncMonitors } from './sync.ts';
+import { withTimeout } from './time-limit.ts';
 
 /**
  * How often to look for due monitors. A check can start this much late before
@@ -46,7 +47,13 @@ export function startScheduler(options: SchedulerOptions): Scheduler {
     retryMs: SYNC_RETRY_MS,
     log,
     async run() {
-      await syncMonitors(() => withTimeout(load(), LOAD_TIMEOUT_MS), dueSet);
+      const loadInTime = () =>
+        withTimeout(
+          load(),
+          LOAD_TIMEOUT_MS,
+          `no answer from Postgres in ${LOAD_TIMEOUT_MS / 1000} s`,
+        );
+      await syncMonitors(loadInTime, dueSet);
       return SYNC_MS;
     },
   });
@@ -104,20 +111,5 @@ export function startScheduler(options: SchedulerOptions): Scheduler {
       `Last minute: ${queued} queued, ${busy} busy, ${pending} pending, ${late} late`,
     );
     return SUMMARY_MS;
-  }
-}
-
-async function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
-  let timer: NodeJS.Timeout | undefined;
-  const timeout = new Promise<never>((_resolve, reject) => {
-    timer = setTimeout(
-      () => reject(new Error(`no answer from Postgres in ${ms / 1000} s`)),
-      ms,
-    );
-  });
-  try {
-    return await Promise.race([promise, timeout]);
-  } finally {
-    clearTimeout(timer);
   }
 }

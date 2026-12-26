@@ -38,6 +38,14 @@ export function parseTarget(
   }
 }
 
+// The host a target points at, written in one way, for counting checks per
+// host. Null when the target is not valid.
+export function targetHost(type: TargetType, target: string): string | null {
+  const host = parseTarget(type, target)?.host;
+  // 'example.com.' is the same host as 'example.com'.
+  return host?.replace(/\.$/, '') ?? null;
+}
+
 function parseHttpUrl(value: string): ParsedTarget | null {
   const url = URL.parse(value);
   if (!url) return null;

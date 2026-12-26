@@ -7,9 +7,6 @@
 //                                  script; the numbers mean nothing
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
-import os from 'node:os';
-import path from 'node:path';
 import { createInterface } from 'node:readline';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
@@ -29,8 +26,9 @@ import {
   checkBenchRedisUrl,
   checkBenchUrl,
 } from './bench-url.ts';
-import { medianOfAll, percentile, readMachine } from './report.ts';
+import { medianOfAll, percentile } from './report.ts';
 import { countRuns, expectedRuns, parseRunId } from './runs.ts';
+import { save } from './save.ts';
 
 const { values: flags } = parseArgs({
   options: {
@@ -86,7 +84,8 @@ async function measureDrift() {
   }
   const median = medianOfAll(runs.map((run) => run.scheduledToQueuedMs));
   const allQueued = runs.every(({ runs: r }) => r.queued === r.expected);
-  await save('scheduler-drift.json', {
+  await save('scheduler-drift.json', redis, flags.smoke, {
+    size,
     notes: [
       'scheduledToQueuedMs is from scheduled_at to when Redis stored the BullMQ job, by the clock of Redis. It is not the start of a check: no check runs here.',
       'A dummy worker finishes every job at once.',
@@ -199,7 +198,8 @@ async function measureEmptiedRedis() {
       workerErrors: seen.errors,
     };
   });
-  await save('scheduler-redis-emptied.json', {
+  await save('scheduler-redis-emptied.json', redis, flags.smoke, {
+    size,
     notes: [
       'Redis is emptied with FLUSHDB while the worker runs. The container is not restarted.',
       'rebuildMs is until the schedule holds every monitor again. allQueuedAgainMs is until each of them has had a new job, which is spread over one interval on purpose.',
@@ -271,6 +271,8 @@ async function withWorker<T>(
         PATH: process.env.PATH,
         DATABASE_URL: target.url,
         REDIS_URL: redisUrl,
+        // Only schedule. The dummy worker takes the jobs.
+        CHECK_CONCURRENCY: '0',
       },
       stdio: ['ignore', 'pipe', 'pipe'],
     },
@@ -315,7 +317,10 @@ async function withWorker<T>(
   }
 }
 
-/** Gives the monitors the IDs from 1 up, because the database is new. */
+/**
+ * Gives the monitors the IDs from 1 up, because the database is new. They must
+ * never point at a real site: 10,000 monitors would flood it.
+ */
 async function addMonitors() {
   const db = createDb(target.url, { maxConnections: 1 });
   try {
@@ -323,39 +328,12 @@ async function addMonitors() {
       INSERT INTO users (github_id, login) VALUES (1, 'bench')`;
     await db.$executeRaw`
       INSERT INTO monitors (user_id, name, type, target, interval_seconds)
-      SELECT 1, 'Monitor ' || n, 'http', 'https://example.com/' || n,
+      SELECT 1, 'Monitor ' || n, 'http', 'http://127.0.0.1:1/' || n,
         ${size.everySeconds}::int
       FROM generate_series(1, ${size.monitors}::int) AS n`;
   } finally {
     await db.$disconnect();
   }
-}
-
-async function save(name: string, result: object) {
-  const folder = flags.smoke
-    ? mkdtempSync(path.join(os.tmpdir(), 'vitals-bench-'))
-    : path.join(import.meta.dirname, 'results');
-  mkdirSync(folder, { recursive: true });
-  const file = path.join(folder, name);
-  const report = {
-    addByHand: { power: 'plugged in or battery?', otherLoad: 'other apps?' },
-    conditions: { ...readMachine(), redis: await readRedis() },
-    size,
-    ...result,
-  };
-  writeFileSync(file, `${JSON.stringify(report, null, 2)}\n`);
-  console.log(`Saved ${file}`);
-}
-
-async function readRedis() {
-  const info = await redis.info('server');
-  const [, saveRule] = await redis.config('GET', 'save');
-  const [, appendOnly] = await redis.config('GET', 'appendonly');
-  return {
-    version: /redis_version:(\S+)/.exec(info)?.[1],
-    save: saveRule,
-    appendonly: appendOnly,
-  };
 }
 
 await main();

@@ -1,4 +1,5 @@
 import { afterAll, beforeAll, expect, test } from 'vitest';
+import { startHangingProxy } from '../test/hanging-proxy.ts';
 import { testTarget } from '../test/test-url.ts';
 import { createDb } from './client.ts';
 
@@ -36,3 +37,42 @@ test.each([
     await db.$disconnect();
   }
 });
+
+test('a query fails in time when Postgres stops replying', async () => {
+  const proxy = await startHangingProxy(target.url, 'never answered', true);
+  const db = createDb(proxy.url, { maxConnections: 1, queryTimeoutMs: 300 });
+  try {
+    await db.$queryRaw`SELECT 1`;
+    const start = performance.now();
+
+    await expect(db.$queryRaw`SELECT 'never answered'`).rejects.toThrow(
+      'Query read timeout',
+    );
+
+    expect(proxy.hanging()).toBe(true);
+    expect(performance.now() - start).toBeLessThan(2000);
+  } finally {
+    await db.$disconnect();
+    await proxy.close();
+  }
+}, 10_000);
+
+test('after a timeout, the next query gets a new connection', async () => {
+  const db = createDb(target.url, { maxConnections: 1, queryTimeoutMs: 300 });
+  const connectionId = async () => {
+    const [row] = await db.$queryRaw<{ id: number }[]>`
+      SELECT pg_backend_pid() AS id`;
+    return row!.id;
+  };
+  try {
+    const before = await connectionId();
+    await expect(db.$queryRaw`SELECT pg_sleep(3)::text`).rejects.toThrow(
+      'Query read timeout',
+    );
+
+    // On the old connection, this would wait for the sleep and time out too.
+    expect(await connectionId()).not.toBe(before);
+  } finally {
+    await db.$disconnect();
+  }
+}, 10_000);

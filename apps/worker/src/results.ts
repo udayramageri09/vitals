@@ -1,0 +1,76 @@
+import type { CheckResult, Db } from '@vitals/db';
+import type { ProbeInput, ProbeResult } from '@vitals/probe';
+import type { Run } from './due-set.ts';
+
+export interface CheckTarget extends ProbeInput {
+  intervalSeconds: number;
+}
+
+/** What to do with a run, by what Postgres holds now. */
+export type CheckState =
+  | { state: 'deleted' }
+  /** An earlier job saved this run, but may have died before publishing it. */
+  | { state: 'saved'; row: CheckResult }
+  | { state: 'paused' }
+  | { state: 'ready'; target: CheckTarget };
+
+/**
+ * Reads the monitor again, because the job may have waited while it changed.
+ * A saved result comes before "paused", so that it can still be published.
+ */
+export async function readCheck(
+  db: Db,
+  { monitorId, scheduledAt }: Run,
+): Promise<CheckState> {
+  const monitor = await db.monitor.findUnique({
+    where: { id: monitorId },
+    select: {
+      type: true,
+      target: true,
+      timeoutMs: true,
+      intervalSeconds: true,
+      isActive: true,
+      results: { where: { scheduledAt } },
+    },
+  });
+  if (!monitor) return { state: 'deleted' };
+  const { isActive, results, ...target } = monitor;
+  if (results[0]) return { state: 'saved', row: results[0] };
+  return isActive ? { state: 'ready', target } : { state: 'paused' };
+}
+
+/**
+ * Saves the result, unless the run already has one: the first result is never
+ * changed. Returns the row that is now in the database, which is the one to
+ * publish, or null if the monitor was deleted.
+ *
+ * If this throws, the row may still have been saved, because only the reply
+ * was lost. Calling it again is safe, and then returns that row.
+ */
+export async function saveResult(
+  db: Db,
+  run: Run,
+  result: ProbeResult,
+): Promise<CheckResult | null> {
+  const { monitorId, scheduledAt } = run;
+  const row = { monitorId, scheduledAt, ...result };
+  try {
+    const { count } = await db.checkResult.createMany({
+      data: row,
+      skipDuplicates: true,
+    });
+    if (count === 1) return row;
+  } catch (error) {
+    if (isMissingMonitor(error)) return null;
+    throw error;
+  }
+  // Null here if the monitor, and its results, were deleted just now.
+  return db.checkResult.findUnique({
+    where: { monitorId_scheduledAt: { monitorId, scheduledAt } },
+  });
+}
+
+/** P2003: the foreign key found no monitor with this ID. */
+function isMissingMonitor(error: unknown): boolean {
+  return error instanceof Error && 'code' in error && error.code === 'P2003';
+}

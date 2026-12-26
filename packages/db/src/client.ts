@@ -9,6 +9,12 @@ export function createDb(
   connectionString: string,
   options: {
     maxConnections?: number;
+    /**
+     * The longest one query may take. After it the query fails, and its
+     * connection is closed instead of going back to the pool. Postgres may
+     * still finish the query, so a write that timed out may have worked.
+     */
+    queryTimeoutMs?: number;
     /** Creates the socket of each connection, so the caller can close it. */
     createSocket?: () => Socket;
   } = {},
@@ -19,6 +25,7 @@ export function createDb(
       max: options.maxConnections,
       // Without this, a server that never answers would block for ever.
       connectionTimeoutMillis: 10_000,
+      query_timeout: options.queryTimeoutMs,
       stream: options.createSocket,
     }),
   });

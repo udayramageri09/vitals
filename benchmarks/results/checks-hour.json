@@ -1,0 +1,93 @@
+{
+  "addByHand": {
+    "power": "plugged in",
+    "otherLoad": "Docker and VS Code"
+  },
+  "conditions": {
+    "date": "2026-12-26T15:43:15.561Z",
+    "cpu": "Intel(R) Core(TM) Ultra 5 125H",
+    "cpuThreads": 18,
+    "memoryGb": 7.475,
+    "os": "Linux 6.18.58.1-microsoft-standard-WSL2",
+    "node": "v26.15.1",
+    "redis": {
+      "version": "8.12.2",
+      "save": "3600 1 300 100 60 10000",
+      "appendonly": "no"
+    }
+  },
+  "notes": [
+    "A duplicate is a run (monitor and scheduled_at) whose probe started more than once in any of the workers. All starts count, also those of the warm-up.",
+    "The fake sites count requests on their own. For every monitor, starts, requests and rows must be equal.",
+    "scheduledToStartedMs is started_at - scheduled_at. It is the real drift, because probes ran.",
+    "outcomes covers the whole run, with the warm-up. host_full counts jobs that were put back, not runs.",
+    "late comes from the logs of the workers, which leave out the last part of a minute."
+  ],
+  "target": "no duplicates, and starts = requests = rows for every monitor",
+  "targetMet": true,
+  "duplicates": 0,
+  "monitorsWithDifferentCounts": 0,
+  "size": {
+    "workers": 4,
+    "monitors": 10000,
+    "everySeconds": 60,
+    "warmUpSeconds": 65,
+    "minutes": 60
+  },
+  "replies": {
+    "fast": {
+      "status": 200,
+      "ms": 50
+    },
+    "slow": {
+      "status": 200,
+      "ms": 3000
+    },
+    "error": {
+      "status": 500,
+      "ms": 50
+    }
+  },
+  "from": "2026-12-26T14:43:04.000Z",
+  "to": "2026-12-26T15:43:04.000Z",
+  "runs": {
+    "expected": 600000,
+    "saved": 600000,
+    "busy": 0,
+    "tooOld": 0,
+    "late": 0,
+    "missing": 0
+  },
+  "totals": {
+    "probesStarted": 611836,
+    "requestsReceived": 611836,
+    "rowsSaved": 611836
+  },
+  "scheduledToStartedMs": {
+    "p50": 51,
+    "p99": 109,
+    "max": 723
+  },
+  "mostAtOnce": {
+    "onOneHost": 4,
+    "forOneMonitor": 1,
+    "inTotal": 194
+  },
+  "outcomes": {
+    "saved": 611836,
+    "already_saved": 0,
+    "deleted": 0,
+    "paused": 0,
+    "too_old": 0,
+    "host_full": 0,
+    "database_down": 0,
+    "redis_down": 0,
+    "given_back": 0,
+    "failed": 0
+  },
+  "workerExitCodes": [0, 0, 0, 0],
+  "workerErrors": {
+    "count": 0,
+    "first": []
+  }
+}

@@ -1,13 +1,26 @@
 import { spawn, type ChildProcess } from 'node:child_process';
 import { once } from 'node:events';
+import type { RequestListener } from 'node:http';
+import { setTimeout as sleep } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { createDb } from '@vitals/db';
-import { afterAll, afterEach, beforeEach, expect, test, vi } from 'vitest';
+import {
+  afterAll,
+  afterEach,
+  beforeAll,
+  beforeEach,
+  expect,
+  test,
+  vi,
+} from 'vitest';
 import { resetDatabase } from '../../../packages/db/test/reset.ts';
 import { testTarget } from '../../../packages/db/test/test-url.ts';
+import { startHttpServer } from '../../../packages/probe/test/http-server.ts';
+import { dropPartitions, listPartitions } from '../test/partitions.ts';
 import { createProxy } from '../test/proxy.ts';
 import { checkTestRedisUrl } from '../test/redis-url.ts';
 import { connectTestRedis, resetRedis } from '../test/redis.ts';
+import { runId } from './due-set.ts';
 import { createCheckQueue } from './queue.ts';
 
 const postgresUrl = testTarget().url;
@@ -16,12 +29,27 @@ const db = createDb(postgresUrl);
 const redis = connectTestRedis();
 const queue = createCheckQueue(redis);
 const workers: ChildProcess[] = [];
+/** While true, the site accepts requests but never answers them. */
+let siteHangs = false;
+const answer: RequestListener = (_request, response) => {
+  if (!siteHangs) response.end();
+};
+type Server = Awaited<ReturnType<typeof startHttpServer>>;
+let server: Server;
+/** Sites of one test only. */
+const ownSites: Server[] = [];
+
+beforeAll(async () => {
+  server = await startHttpServer(answer);
+});
 
 beforeEach(async () => {
+  siteHangs = false;
+  server.paths.length = 0;
   await queue.waitUntilReady();
   await resetRedis(redis);
   await resetDatabase(db);
-  await dropPartitions();
+  await dropPartitions(db);
   // One monitor is due in each second of the 30 s interval.
   const user = await db.user.create({ data: { githubId: 1n, login: 'uday' } });
   await db.monitor.createMany({
@@ -29,7 +57,7 @@ beforeEach(async () => {
       userId: user.id,
       name: 'Example',
       type: 'http' as const,
-      target: 'https://example.com',
+      target: `http://127.0.0.1:${server.port}/`,
       intervalSeconds: 30,
     })),
   });
@@ -37,31 +65,38 @@ beforeEach(async () => {
 
 afterEach(() => {
   for (const worker of workers.splice(0)) worker.kill('SIGKILL');
+  for (const site of ownSites.splice(0)) site.close();
 });
 
 afterAll(async () => {
-  await dropPartitions();
+  server.close();
+  await dropPartitions(db);
   await db.$disconnect();
   await queue.close();
   await resetRedis(redis);
   await redis.quit();
 });
 
-async function partitions(): Promise<string[]> {
-  const rows = await db.$queryRaw<{ name: string }[]>`
-    SELECT inhrelid::regclass::text AS name FROM pg_inherits
-    WHERE inhparent = 'check_results'::regclass ORDER BY name`;
-  return rows.map((row) => row.name);
-}
-
-async function dropPartitions() {
-  for (const name of await partitions()) {
-    await db.$executeRawUnsafe(`DROP TABLE "${name}"`);
+/** Gives every monitor its own address, so the limit per host is never hit. */
+async function useOwnSites(): Promise<void> {
+  for (const { id } of await db.monitor.findMany()) {
+    const host = `127.0.2.${id}`;
+    const site = await startHttpServer(answer, undefined, host);
+    ownSites.push(site);
+    await db.monitor.update({
+      where: { id },
+      data: { target: `http://${host}:${site.port}/` },
+    });
   }
 }
 
 /** Starts the real worker process, as npm start does. */
-function startWorker(env: { DATABASE_URL: string; REDIS_URL: string }) {
+function startWorker(env: {
+  DATABASE_URL: string;
+  REDIS_URL: string;
+  CHECK_CONCURRENCY?: string;
+  LOG_CHECKS?: string;
+}) {
   const worker = spawn(
     process.execPath,
     [fileURLToPath(new URL('index.ts', import.meta.url))],
@@ -75,6 +110,10 @@ function startWorker(env: { DATABASE_URL: string; REDIS_URL: string }) {
   const exited = once(worker, 'exit');
   return {
     output: () => output,
+    /** The IDs of the runs it has probed. */
+    probed: () => [...output.matchAll(/^Probe (\S+)$/gm)].map(([, id]) => id!),
+    signal: (signal: NodeJS.Signals) => worker.kill(signal),
+    running: () => worker.exitCode === null && worker.signalCode === null,
     async stop(signal: NodeJS.Signals) {
       const start = Date.now();
       worker.kill(signal);
@@ -84,28 +123,40 @@ function startWorker(env: { DATABASE_URL: string; REDIS_URL: string }) {
   };
 }
 
-const waitForJobs = () =>
-  vi.waitFor(
-    async () => expect(await queue.getWaitingCount()).toBeGreaterThan(1),
+/** A log line about a failure, but not the summary's "0 failed". */
+const FAILURE = /(?<!\b0) failed/;
+
+/** Waits until more results are saved than there were. */
+const waitForResults = async () => {
+  const before = await db.checkResult.count();
+  await vi.waitFor(
+    async () =>
+      expect(await db.checkResult.count()).toBeGreaterThan(before + 1),
     { timeout: 15_000, interval: 100 },
   );
+};
+const savedRuns = async () =>
+  (await db.checkResult.findMany()).map((row) => runId(row));
 
 test.each(['SIGTERM', 'SIGINT'] as const)(
-  'creates partitions, queues jobs and stops cleanly on %s',
+  'creates partitions, checks sites and stops cleanly on %s',
   async (signal) => {
     const worker = startWorker({
       DATABASE_URL: postgresUrl,
       REDIS_URL: redisUrl,
     });
-    await waitForJobs();
-    expect(await partitions()).toHaveLength(8);
+    await waitForResults();
+    expect(await listPartitions(db)).toHaveLength(8);
 
     const { code, ms } = await worker.stop(signal);
 
     expect(code).toBe(0);
     expect(ms).toBeLessThan(5000);
     expect(worker.output()).toMatch(/Stopped\.\n$/);
-    expect(worker.output()).not.toContain('failed');
+    expect(worker.output()).not.toMatch(FAILURE);
+    // Each check that began was also saved.
+    expect(await db.checkResult.count()).toBe(server.paths.length);
+    expect(await queue.getActiveCount()).toBe(0);
     expect(await redis.zcard('vitals:scheduler:pending')).toBe(0);
   },
   30_000,
@@ -127,7 +178,7 @@ test('recovers when Redis and Postgres are down at startup and later', async () 
       { timeout: 10_000 },
     );
     await Promise.all([postgresProxy.up(), redisProxy.up()]);
-    await waitForJobs();
+    await waitForResults();
 
     await Promise.all([postgresProxy.down(), redisProxy.down()]);
     await vi.waitFor(
@@ -137,7 +188,7 @@ test('recovers when Redis and Postgres are down at startup and later', async () 
     // Redis also comes back empty, so new jobs need both of them.
     await redis.flushdb();
     await Promise.all([postgresProxy.up(), redisProxy.up()]);
-    await waitForJobs();
+    await waitForResults();
 
     expect(await worker.stop('SIGTERM')).toMatchObject({ code: 0 });
   } finally {
@@ -166,13 +217,13 @@ test('stops cleanly while Redis and Postgres are down', async () => {
 test('two workers starting together both start cleanly', async () => {
   const env = { DATABASE_URL: postgresUrl, REDIS_URL: redisUrl };
   const both = [startWorker(env), startWorker(env)];
-  await waitForJobs();
+  await waitForResults();
 
   const stopped = await Promise.all(both.map((w) => w.stop('SIGTERM')));
 
   expect(stopped.map(({ code }) => code)).toEqual([0, 0]);
-  expect(await partitions()).toHaveLength(8);
-  for (const worker of both) expect(worker.output()).not.toContain('failed');
+  expect(await listPartitions(db)).toHaveLength(8);
+  for (const worker of both) expect(worker.output()).not.toMatch(FAILURE);
   // Only one of them created the partitions.
   const created = both.filter((w) => w.output().includes('Partitions created'));
   expect(created).toHaveLength(1);
@@ -180,7 +231,131 @@ test('two workers starting together both start cleanly', async () => {
 
 test('exits with an error if a setting is missing', async () => {
   const worker = startWorker({ DATABASE_URL: '', REDIS_URL: redisUrl });
-  await vi.waitFor(() => expect(worker.output()).toContain('DATABASE_URL'));
+  await vi.waitFor(() => expect(worker.output()).toContain('DATABASE_URL'), {
+    timeout: 10_000,
+  });
 
   expect((await worker.stop('SIGTERM')).code).toBe(1);
-});
+}, 15_000);
+
+test('with CHECK_CONCURRENCY=0 it only queues jobs', async () => {
+  const worker = startWorker({
+    DATABASE_URL: postgresUrl,
+    REDIS_URL: redisUrl,
+    CHECK_CONCURRENCY: '0',
+  });
+  await vi.waitFor(
+    async () => expect(await queue.getWaitingCount()).toBeGreaterThan(1),
+    { timeout: 15_000, interval: 100 },
+  );
+
+  expect(await worker.stop('SIGTERM')).toMatchObject({ code: 0 });
+  expect(server.paths).toEqual([]);
+}, 20_000);
+
+test('stopping during slow checks gives them back to the queue', async () => {
+  const env = {
+    DATABASE_URL: postgresUrl,
+    REDIS_URL: redisUrl,
+    LOG_CHECKS: '1',
+  };
+  siteHangs = true;
+  const worker = startWorker(env);
+  await vi.waitFor(() => expect(server.paths.length).toBeGreaterThan(0), {
+    timeout: 15_000,
+  });
+
+  const { code, ms } = await worker.stop('SIGTERM');
+
+  expect(code).toBe(0);
+  expect(ms).toBeLessThan(9000);
+  const cutOff = worker.probed();
+  expect(await queue.getActiveCount()).toBe(0);
+  expect(await db.checkResult.count()).toBe(0);
+
+  siteHangs = false;
+  startWorker(env);
+  await vi.waitFor(
+    async () =>
+      expect(await savedRuns()).toEqual(expect.arrayContaining(cutOff)),
+    { timeout: 10_000 },
+  );
+}, 40_000);
+
+// With the real lock times, so this one is slow.
+test('a killed and a frozen worker lose no check', async () => {
+  // On one host, one worker could take all slots and the other get no check.
+  await useOwnSites();
+  const env = {
+    DATABASE_URL: postgresUrl,
+    REDIS_URL: redisUrl,
+    LOG_CHECKS: '1',
+  };
+  siteHangs = true;
+  const killed = startWorker(env);
+  const frozen = startWorker(env);
+  await vi.waitFor(
+    () => {
+      expect(killed.probed()).not.toHaveLength(0);
+      expect(frozen.probed()).not.toHaveLength(0);
+    },
+    { timeout: 15_000 },
+  );
+  frozen.signal('SIGSTOP');
+  await killed.stop('SIGKILL');
+  // Inserts that Postgres had already received may still finish.
+  await sleep(500);
+  siteHangs = false;
+  // A check that timed out before the kill already has its row.
+  const savedBefore = await savedRuns();
+  const cutOff = [...killed.probed(), ...frozen.probed()].filter(
+    (id) => !savedBefore.includes(id),
+  );
+  expect(cutOff).not.toHaveLength(0);
+
+  const other = startWorker(env);
+  const missing = async () => {
+    const saved = await savedRuns();
+    return cutOff.filter((id) => !saved.includes(id));
+  };
+  try {
+    await vi.waitFor(async () => expect(await missing()).toEqual([]), {
+      timeout: 60_000,
+      interval: 200,
+    });
+  } catch {
+    // Rare and slow to repeat, so say all there is to know.
+    const jobs = await Promise.all(
+      (await missing()).map(async (id) => {
+        const job = await queue.getJob(id);
+        return { id, state: await job?.getState(), job: job?.asJSON() };
+      }),
+    );
+    throw new Error(
+      `Not saved: ${JSON.stringify(jobs)}\nKilled:\n${killed.output()}\n` +
+        `Frozen:\n${frozen.output()}\nOther:\n${other.output()}`,
+    );
+  }
+  expect(other.probed()).toEqual(expect.arrayContaining(cutOff));
+  const rowsOf = async (ids: string[]) =>
+    (await db.checkResult.findMany({ orderBy: { monitorId: 'asc' } })).filter(
+      (row) => ids.includes(runId(row)),
+    );
+  const saved = await rowsOf(cutOff);
+  expect(saved).toHaveLength(cutOff.length);
+
+  // The frozen one wakes up with checks that others have finished.
+  frozen.signal('SIGCONT');
+  await vi.waitFor(
+    () => expect(frozen.output()).toMatch(/Check worker: .*lock/i),
+    { timeout: 15_000 },
+  );
+  expect(await rowsOf(cutOff)).toEqual(saved);
+  expect(frozen.running()).toBe(true);
+
+  const stopped = await Promise.all([
+    frozen.stop('SIGTERM'),
+    other.stop('SIGTERM'),
+  ]);
+  expect(stopped.map(({ code }) => code)).toEqual([0, 0]);
+}, 120_000);
