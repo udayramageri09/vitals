@@ -38,6 +38,7 @@ import {
   differentMonitors,
   expectedRuns,
   findRepeats,
+  parseStart,
   sortRuns,
   unsavedWarning,
 } from './runs.ts';
@@ -73,8 +74,10 @@ const db = createDb(target.url, { maxConnections: 2 });
 
 /** What all workers did, from their logs and the events of BullMQ. */
 const seen = {
-  /** Every probe that started, in all workers. */
+  /** Every normal probe that started, in all workers. */
   starts: [] as string[],
+  /** Every re-check that started. The scheduler doesn't plan these. */
+  recheckStarts: [] as string[],
   busy: new Set<string>(),
   tooOld: new Set<string>(),
   late: 0,
@@ -128,7 +131,8 @@ async function measure(sites: FakeTarget) {
   await waitForQueue();
   const codes = await Promise.all(workers.map((worker) => worker.stop()));
 
-  const rows = await savedRuns();
+  const rows = await savedRuns(false);
+  const recheckRows = await savedRuns(true);
   const groups = { saved: new Set(rows), busy: seen.busy, tooOld: seen.tooOld };
   const repeats = findRepeats(seen.starts);
   const common = {
@@ -139,9 +143,12 @@ async function measure(sites: FakeTarget) {
     runs: sortRuns(expected, groups, seen.late),
     totals: {
       probesStarted: seen.starts.length,
+      recheckProbesStarted: seen.recheckStarts.length,
       requestsReceived: [...sites.requests.values()].reduce((a, b) => a + b, 0),
       rowsSaved: rows.length,
+      recheckRowsSaved: recheckRows.length,
     },
+    recheckDuplicates: findRepeats(seen.recheckStarts).length,
     scheduledToStartedMs: await readDrift(from, to),
     mostAtOnce: sites.most,
     outcomes: seen.outcomes,
@@ -165,6 +172,7 @@ async function measure(sites: FakeTarget) {
         'cutOff is the number of its checks that had started but had no saved row. lastSavedMs is from the kill until the last of them was saved by another worker.',
         'outcomes leaves out the last part of a minute of the workers that were killed.',
         'A check that was cut off has to start again, so it is expected to start twice.',
+        'All of this is about normal runs. Re-checks are only counted in totals and recheckDuplicates: one that was cut off may start twice, or be skipped because it is no longer needed.',
       ],
       target: 'no run that was cut off is lost, and nothing else starts twice',
       targetMet:
@@ -184,20 +192,25 @@ async function measure(sites: FakeTarget) {
     report(result);
   } else {
     const different = differentMonitors(
-      countByMonitor(seen.starts),
+      // The sites can't tell a re-check from a normal check, so count both.
+      countByMonitor([...seen.starts, ...seen.recheckStarts]),
       sites.requests,
-      countByMonitor(rows),
+      countByMonitor([...rows, ...recheckRows]),
     );
     const result = {
       notes: [
         'A duplicate is a run (monitor and scheduled_at) whose probe started more than once in any of the workers. All starts count, also those of the warm-up.',
-        'The fake sites count requests on their own. For every monitor, starts, requests and rows must be equal.',
+        'The fake sites count requests on their own. For every monitor, starts, requests and rows must be equal, with the re-checks.',
+        'duplicates, runs, probesStarted and rowsSaved are about normal runs only. Re-checks have their own counts.',
         'scheduledToStartedMs is started_at - scheduled_at. It is the real drift, because probes ran.',
         'outcomes covers the whole run, with the warm-up. host_full counts jobs that were put back, not runs.',
         'late comes from the logs of the workers, which leave out the last part of a minute.',
       ],
       target: 'no duplicates, and starts = requests = rows for every monitor',
-      targetMet: repeats.length === 0 && different.length === 0,
+      targetMet:
+        repeats.length === 0 &&
+        common.recheckDuplicates === 0 &&
+        different.length === 0,
       duplicates: repeats.length,
       monitorsWithDifferentCounts: different.length,
       ...common,
@@ -276,12 +289,15 @@ async function waitUntilBusy(worker: WorkerProcess): Promise<void> {
 }
 
 async function withoutRow(runs: string[]): Promise<string[]> {
-  const saved = new Set(await savedRuns(runs));
+  const saved = new Set(await savedRuns(false, runs));
   return runs.filter((run) => !saved.has(run));
 }
 
-/** The IDs of the saved runs: of all of them, or of those in the list. */
-async function savedRuns(among: string[] | null = null): Promise<string[]> {
+/** The IDs of the saved normal runs or re-checks: all, or those in the list. */
+async function savedRuns(
+  isRecheck: boolean,
+  among: string[] | null = null,
+): Promise<string[]> {
   const parts = among?.map((run) => run.split('-').map(Number));
   const rows = parts
     ? await db.$queryRaw<{ id: string }[]>`
@@ -289,11 +305,12 @@ async function savedRuns(among: string[] | null = null): Promise<string[]> {
         FROM unnest(${parts.map(([id]) => id!)}::int[],
           ${parts.map(([, at]) => at!)}::bigint[]) AS run (id, at)
         JOIN check_results ON monitor_id = run.id
-          AND scheduled_at = to_timestamp(run.at / 1000.0)`
+          AND scheduled_at = to_timestamp(run.at / 1000.0)
+        WHERE is_recheck = ${isRecheck}`
     : await db.$queryRaw<{ id: string }[]>`
         SELECT monitor_id || '-' ||
           (extract(epoch FROM scheduled_at) * 1000)::bigint AS id
-        FROM check_results`;
+        FROM check_results WHERE is_recheck = ${isRecheck}`;
   return rows.map(({ id }) => id);
 }
 
@@ -301,7 +318,8 @@ async function readDrift(from: number, to: number) {
   const rows = await db.$queryRaw<{ ms: number }[]>`
     SELECT (extract(epoch FROM started_at - scheduled_at) * 1000)::int AS ms
     FROM check_results
-    WHERE scheduled_at >= ${new Date(from)} AND scheduled_at < ${new Date(to)}`;
+    WHERE scheduled_at >= ${new Date(from)} AND scheduled_at < ${new Date(to)}
+      AND NOT is_recheck`;
   const delays = rows.map(({ ms }) => ms);
   return {
     p50: percentile(delays, 50),
@@ -323,7 +341,7 @@ async function waitForQueue(): Promise<void> {
 }
 
 interface WorkerProcess {
-  /** The probes it has started. */
+  /** The normal probes it has started. */
   starts: string[];
   running(): boolean;
   /** Stops it cleanly and returns its exit code. */
@@ -352,10 +370,14 @@ function startWorker(): WorkerProcess {
   const closed = once(child, 'close') as Promise<[number | null]>;
   const starts: string[] = [];
   createInterface({ input: child.stdout }).on('line', (line) => {
-    const run = /^Probe (\S+)$/.exec(line)?.[1];
-    if (run) {
-      starts.push(run);
-      seen.starts.push(run);
+    const start = parseStart(line);
+    if (start?.isRecheck) {
+      seen.recheckStarts.push(start.id);
+      return;
+    }
+    if (start) {
+      starts.push(start.id);
+      seen.starts.push(start.id);
       return;
     }
     const late = /^Last minute: .* (\d+) late$/.exec(line)?.[1];

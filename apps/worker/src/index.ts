@@ -69,8 +69,9 @@ const checks =
     ? null
     : startCheckWorker({
         connection: jobsRedis,
-        parts: createCheckParts(db, redis, console, (run) => {
-          if (config.logChecks) console.log(`Probe ${runId(run)}`);
+        parts: createCheckParts(db, redis, queue, console, (run) => {
+          if (!config.logChecks) return;
+          console.log(`${run.recheck ? 'Re-check' : 'Probe'} ${runId(run)}`);
         }),
         concurrency: config.checkConcurrency,
         log: console,

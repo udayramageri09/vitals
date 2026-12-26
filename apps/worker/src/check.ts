@@ -1,9 +1,10 @@
+import { recheckAt, type AlertState } from '@vitals/alerts';
 import type { CheckResult } from '@vitals/db';
 import { targetHost, type ProbeInput, type ProbeResult } from '@vitals/probe';
 import { isConnectionError } from './db-errors.ts';
-import type { Run } from './due-set.ts';
 import type { HostLimit } from './host-limit.ts';
 import { describeError, type Log } from './loop.ts';
+import type { CheckRun } from './queue.ts';
 import type { CheckState, CheckTarget } from './results.ts';
 import { retryFor, TimeLimitError, withTimeout } from './time-limit.ts';
 
@@ -17,6 +18,7 @@ const PROBE_EXTRA_MS = 5000;
 const SAVE_MS = 30_000;
 const PUBLISH_MS = 5000;
 const APPLY_MS = 10_000;
+const RECHECK_MS = 5000;
 /** The longest a check can take, if every part needs all of its time. */
 export const LONGEST_CHECK_MS =
   READ_MS +
@@ -24,7 +26,8 @@ export const LONGEST_CHECK_MS =
   (MAX_TIMEOUT_MS + PROBE_EXTRA_MS) +
   SAVE_MS +
   PUBLISH_MS +
-  APPLY_MS;
+  APPLY_MS +
+  RECHECK_MS;
 /**
  * A run this late is still checked, even if its interval is shorter. It leaves
  * time to recover the job of a worker that died.
@@ -39,6 +42,8 @@ export type Outcome =
   | 'deleted'
   | 'paused'
   | 'too_old'
+  /** A re-check that is no longer needed, so it was not probed. */
+  | 'state_changed'
   /** Not probed. Try the same job again soon. */
   | 'host_full'
   /** Not probed, or saved but not applied. The same job can do the rest. */
@@ -46,15 +51,16 @@ export type Outcome =
   | 'redis_down';
 
 export interface CheckParts {
-  read: (run: Run) => Promise<CheckState>;
+  read: (run: CheckRun) => Promise<CheckState>;
   probe: (input: ProbeInput) => Promise<ProbeResult>;
-  save: (run: Run, result: ProbeResult) => Promise<CheckResult | null>;
+  save: (run: CheckRun, result: ProbeResult) => Promise<CheckResult | null>;
   publish: (row: CheckResult) => Promise<void>;
-  /** Updates the monitor's state and incident from the saved results. */
-  apply: (run: Run) => Promise<unknown>;
+  /** Updates the monitor's state and incident. Null if it is paused. */
+  apply: (run: CheckRun) => Promise<AlertState | null>;
+  queueRecheck: (run: Required<CheckRun>) => Promise<void>;
   hosts: Pick<HostLimit, 'take' | 'release'>;
   /** Called just before each probe, so that repeats can be counted. */
-  onProbe: (run: Run) => void;
+  onProbe: (run: CheckRun) => void;
   log: Log;
 }
 
@@ -64,7 +70,7 @@ export interface CheckParts {
  * Once the signal is aborted, it starts no probe and tries nothing again.
  */
 export async function runCheck(
-  run: Run,
+  run: CheckRun,
   parts: CheckParts,
   signal: AbortSignal,
 ): Promise<Outcome> {
@@ -73,11 +79,11 @@ export async function runCheck(
   switch (current.state) {
     case 'deleted':
     case 'paused':
+    case 'state_changed':
       return current.state;
     case 'saved':
       // The job that saved it may have died before it could publish.
-      await publish(current.row);
-      return (await apply()) ? 'already_saved' : 'database_down';
+      return await finish(current.row, 'already_saved');
   }
 
   const { target } = current;
@@ -91,8 +97,16 @@ export async function runCheck(
     signal,
   });
   if (!row) return 'deleted';
-  await publish(row);
-  return (await apply()) ? 'saved' : 'database_down';
+  return await finish(row, 'saved');
+
+  /** What is left to do once the row is safe. All of it can be repeated. */
+  async function finish(row: CheckResult, outcome: Outcome): Promise<Outcome> {
+    await publish(row);
+    const state = await apply();
+    if (state === 'database_down') return state;
+    if (state) await queueRecheck(state, row);
+    return outcome;
+  }
 
   /** Null if Postgres can't be reached. Nothing has been checked then. */
   async function readState(): Promise<CheckState | null> {
@@ -146,20 +160,49 @@ export async function runCheck(
   }
 
   /**
-   * False if Postgres can't be reached. It is tried only once, because the job
-   * is put back then, and finds the saved row without a new probe.
+   * Only the row that changed the state, and was the last one applied, asks for
+   * a re-check. A failure doesn't fail the check: the next normal check then
+   * finds out the same, only later.
    */
-  async function apply(): Promise<boolean> {
+  async function queueRecheck(
+    state: AlertState,
+    row: CheckResult,
+  ): Promise<void> {
+    const { status, since } = state;
+    const scheduledAt = recheckAt(state, row);
+    if (!scheduledAt || !since) return;
     try {
       await withTimeout(
+        parts.queueRecheck({
+          monitorId: row.monitorId,
+          scheduledAt,
+          recheck: { status, since },
+        }),
+        RECHECK_MS,
+        `no answer from Redis in ${RECHECK_MS / 1000} s`,
+      );
+    } catch (error) {
+      parts.log.error(
+        `Re-check of monitor ${row.monitorId} not queued: ` +
+          describeError(error),
+      );
+    }
+  }
+
+  /**
+   * Tells if Postgres can't be reached. It is tried only once, because the job
+   * is put back then, and finds the saved row without a new probe.
+   */
+  async function apply(): Promise<AlertState | null | 'database_down'> {
+    try {
+      return await withTimeout(
         parts.apply(run),
         APPLY_MS,
         `no answer from Postgres in ${APPLY_MS / 1000} s`,
       );
-      return true;
     } catch (error) {
       if (isConnectionError(error) || error instanceof TimeLimitError) {
-        return false;
+        return 'database_down';
       }
       throw error;
     }
@@ -183,7 +226,7 @@ export async function runCheck(
 }
 
 /** A daily monitor may be hours late: its next run is still further away. */
-function isTooOld({ scheduledAt }: Run, target: CheckTarget): boolean {
+function isTooOld({ scheduledAt }: CheckRun, target: CheckTarget): boolean {
   const lateMs = Date.now() - scheduledAt.getTime();
   return lateMs > Math.max(target.intervalSeconds * 1000, MIN_TOO_OLD_MS);
 }

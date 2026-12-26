@@ -4,6 +4,7 @@ import {
   countByMonitor,
   differentMonitors,
   findRepeats,
+  parseStart,
   sortRuns,
   unsavedWarning,
 } from './runs.ts';
@@ -100,4 +101,17 @@ test('the fake target answers by monitor and counts its requests', async () => {
   } finally {
     target.close();
   }
+});
+
+test('normal probes and re-checks are told apart by the log', () => {
+  expect(parseStart('Probe 7-60000')).toEqual({
+    id: '7-60000',
+    isRecheck: false,
+  });
+  expect(parseStart('Re-check 7-65050')).toEqual({
+    id: '7-65050',
+    isRecheck: true,
+  });
+  expect(parseStart('Re-check of monitor 7 not queued: x')).toBeNull();
+  expect(parseStart('Worker started.')).toBeNull();
 });

@@ -6,9 +6,11 @@ import { connectTestRedis, resetRedis } from '../test/redis.ts';
 import { DueSet, type Run } from './due-set.ts';
 import {
   addJobs,
+  addRecheck,
   CHECK_QUEUE,
   createCheckQueue,
   queuePending,
+  runOf,
   type CheckJob,
 } from './queue.ts';
 
@@ -197,4 +199,40 @@ test('a large backlog is sent in batches, over several ticks', async () => {
 
   expect(await queuePending(dueSet, queue)).toEqual({ queued: 100, busy: 0 });
   expect(await queue.getWaitingCount()).toBe(2100);
+});
+
+const recheck7 = {
+  monitorId: 7,
+  scheduledAt: at(12.1),
+  recheck: { status: 'suspect' as const, since: at(7) },
+};
+
+test('a re-check waits for its time and keeps the state it is for', async () => {
+  await addRecheck(queue, recheck7, at(7.1));
+
+  const [job, ...others] = await queue.getDelayed();
+  expect(others).toEqual([]);
+  expect(job).toMatchObject({ id: `7-${start + 12_100}`, delay: 5000 });
+  expect(runOf(job!.data)).toEqual(recheck7);
+});
+
+test('asking for the same re-check twice queues it once', async () => {
+  await addRecheck(queue, recheck7, at(7.1));
+  await addRecheck(queue, recheck7, at(9));
+
+  expect(await queue.getDelayedCount()).toBe(1);
+});
+
+test('a re-check and normal runs do not block each other', async () => {
+  // A normal job is unfinished, and the re-check is still added.
+  expect(await addJobs(queue, [run7])).toBe(1);
+  await addRecheck(queue, recheck7, at(7.1));
+  expect(await queue.getDelayedCount()).toBe(1);
+  // The busy rule still holds for normal runs.
+  expect(await addJobs(queue, [{ ...run7, scheduledAt: at(67) }])).toBe(0);
+
+  // Once the normal job is done, only the re-check is left.
+  await finishOneJob();
+  expect(await addJobs(queue, [{ ...run7, scheduledAt: at(127) }])).toBe(1);
+  expect(await queue.getDelayedCount()).toBe(1);
 });

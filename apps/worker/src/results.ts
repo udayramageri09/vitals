@@ -1,6 +1,6 @@
 import type { CheckResult, Db } from '@vitals/db';
 import type { ProbeInput, ProbeResult } from '@vitals/probe';
-import type { Run } from './due-set.ts';
+import type { CheckRun } from './queue.ts';
 
 export interface CheckTarget extends ProbeInput {
   intervalSeconds: number;
@@ -12,6 +12,8 @@ export type CheckState =
   /** An earlier job saved this run, but may have died before publishing it. */
   | { state: 'saved'; row: CheckResult }
   | { state: 'paused' }
+  /** A re-check that is no longer needed. */
+  | { state: 'state_changed' }
   | { state: 'ready'; target: CheckTarget };
 
 /**
@@ -20,7 +22,7 @@ export type CheckState =
  */
 export async function readCheck(
   db: Db,
-  { monitorId, scheduledAt }: Run,
+  { monitorId, scheduledAt, recheck }: CheckRun,
 ): Promise<CheckState> {
   const monitor = await db.monitor.findUnique({
     where: { id: monitorId },
@@ -36,7 +38,17 @@ export async function readCheck(
   if (!monitor) return { state: 'deleted' };
   const { isActive, results, ...target } = monitor;
   if (results[0]) return { state: 'saved', row: results[0] };
-  return isActive ? { state: 'ready', target } : { state: 'paused' };
+  if (!isActive) return { state: 'paused' };
+  if (recheck) {
+    // A newer result has already settled what this was meant to find out, or
+    // has started another change, which has its own re-check.
+    const now = await db.monitorState.findUnique({ where: { monitorId } });
+    const isSame =
+      now?.status === recheck.status &&
+      now.since?.getTime() === recheck.since.getTime();
+    if (!isSame) return { state: 'state_changed' };
+  }
+  return { state: 'ready', target };
 }
 
 /**
@@ -49,11 +61,12 @@ export async function readCheck(
  */
 export async function saveResult(
   db: Db,
-  run: Run,
+  run: CheckRun,
   result: ProbeResult,
 ): Promise<CheckResult | null> {
   const { monitorId, scheduledAt } = run;
-  const row = { monitorId, scheduledAt, isRecheck: false, ...result };
+  const isRecheck = run.recheck !== undefined;
+  const row = { monitorId, scheduledAt, isRecheck, ...result };
   try {
     const { count } = await db.checkResult.createMany({
       data: row,

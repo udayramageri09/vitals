@@ -119,7 +119,9 @@ function startWorker({
   };
   const probed: string[] = [];
   const parts = {
-    ...createCheckParts(db, redis, log, (run) => probed.push(runId(run))),
+    ...createCheckParts(db, redis, queue, log, (run) =>
+      probed.push(runId(run)),
+    ),
     ...changes,
   };
   const worker = startCheckWorker({
@@ -244,7 +246,9 @@ test('a worker that lost its lock leaves the job to its new owner', async () => 
   const heldBack =
     (until: Promise<void>): CheckParts['probe'] =>
     async (input) => {
-      const result = await createCheckParts(db, redis, console).probe(input);
+      const result = await createCheckParts(db, redis, queue, console).probe(
+        input,
+      );
       await until;
       return result;
     };
@@ -319,7 +323,9 @@ test('never more than 5 checks on one host, with two workers', async () => {
   let most = 0;
   const counted: CheckParts['probe'] = async (input) => {
     most = Math.max(most, ++now);
-    const result = await createCheckParts(db, redis, console).probe(input);
+    const result = await createCheckParts(db, redis, queue, console).probe(
+      input,
+    );
     now--;
     return result;
   };
@@ -447,4 +453,187 @@ test('stopping while Redis is down still saves a check that ends in time', async
   await waitForState(run, 'completed');
   expect(await outcomeOf(run)).toBe('already_saved');
   expect(other.probed).toEqual([]);
+});
+
+/** Adds a normal run of the monitor, some seconds after `run`, and does it. */
+async function checkLater(run: Run, seconds: number): Promise<Run> {
+  const later = {
+    ...run,
+    scheduledAt: new Date(run.scheduledAt.getTime() + seconds * 1000),
+  };
+  runs.add(runId(later));
+  expect(await addJobs(queue, [later])).toBe(1);
+  await waitForState(later, 'completed');
+  return later;
+}
+const rechecks = () => queue.getDelayed();
+const theState = () => db.monitorState.findFirstOrThrow();
+
+test('an outage is confirmed by a re-check after 5 s', async () => {
+  site.status = 500;
+  const run = await addMonitor();
+  await addJobs(queue, [run]);
+  startWorker();
+  await waitForState(run, 'completed');
+  expect(await db.incident.count()).toBe(0);
+  const [first] = await rows();
+
+  await vi.waitFor(async () => expect(await db.incident.count()).toBe(1), {
+    timeout: 10_000,
+    interval: 50,
+  });
+
+  expect(await db.incident.findMany()).toMatchObject([
+    { openedAt: first!.startedAt },
+  ]);
+  const [normal, again] = await db.checkResult.findMany({
+    orderBy: { scheduledAt: 'asc' },
+  });
+  expect(normal).toMatchObject({ ...run, isRecheck: false });
+  expect(again).toMatchObject({ ok: false, isRecheck: true });
+  const endedAt = first!.startedAt.getTime() + first!.totalMs;
+  const waited = again!.scheduledAt.getTime() - endedAt;
+  expect(waited).toBeGreaterThanOrEqual(5000);
+  expect(waited).toBeLessThanOrEqual(5001);
+  // It confirmed the outage, so there is nothing more to re-check.
+  expect(await rechecks()).toEqual([]);
+}, 20_000);
+
+test('killed before queuing the re-check: another worker queues it once', async () => {
+  site.status = 500;
+  const run = await addMonitor();
+  await addJobs(queue, [run]);
+  const dying = startWorker({ changes: { queueRecheck: never } });
+  await vi.waitFor(async () => {
+    expect(await db.monitorState.count()).toBe(1);
+  });
+  await dying.kill();
+  expect(await rechecks()).toEqual([]);
+
+  startWorker();
+  await waitForState(run, 'completed');
+
+  expect(await outcomeOf(run)).toBe('already_saved');
+  const [row] = await rows();
+  const jobs = await rechecks();
+  expect(jobs).toHaveLength(1);
+  expect(jobs[0]!.data.recheck).toEqual({
+    status: 'suspect',
+    since: row!.startedAt.getTime(),
+  });
+});
+
+test('if the re-check can not be queued, the next normal check takes over', async () => {
+  site.status = 500;
+  const run = await addMonitor();
+  await addJobs(queue, [run]);
+  const worker = startWorker({
+    changes: { queueRecheck: () => Promise.reject(new Error('Redis is down')) },
+  });
+  await waitForState(run, 'completed');
+  expect(await outcomeOf(run)).toBe('saved');
+  expect(worker.log.error).toHaveBeenCalledWith(
+    `Re-check of monitor ${run.monitorId} not queued: Redis is down`,
+  );
+  expect(await rechecks()).toEqual([]);
+
+  await checkLater(run, 30);
+
+  expect(await db.incident.count()).toBe(1);
+});
+
+test('a re-check is skipped if a normal check has confirmed the outage', async () => {
+  site.status = 500;
+  const run = await addMonitor();
+  await addJobs(queue, [run]);
+  const worker = startWorker();
+  await waitForState(run, 'completed');
+  await checkLater(run, 1);
+  expect(await db.incident.count()).toBe(1);
+
+  const [job] = await rechecks();
+  await job!.promote();
+
+  await vi.waitFor(async () => expect(await job!.getState()).toBe('completed'));
+  expect((await queue.getJob(job!.id!))?.returnvalue).toBe('state_changed');
+  expect(worker.probed).toHaveLength(2);
+  expect(await rows()).toHaveLength(2);
+});
+
+test('a flapping site: only the re-check of its last recovery is done', async () => {
+  const run = await addMonitor();
+  const { monitorId } = run;
+  const openedAt = new Date(Date.now() - 60_000);
+  await db.incident.create({
+    data: { monitorId, openedAt, cause: 'http_status' },
+  });
+  await db.monitorState.create({
+    data: {
+      monitorId,
+      status: 'down',
+      flapping: true,
+      lastScheduledAt: openedAt,
+    },
+  });
+  const worker = startWorker();
+
+  // Up, down, up, down, up: three recoveries, each with its own re-check.
+  await addJobs(queue, [run]);
+  await waitForState(run, 'completed');
+  for (const [seconds, status] of [
+    [1, 500],
+    [2, 200],
+    [3, 500],
+    [4, 200],
+  ] as const) {
+    site.status = status;
+    await checkLater(run, seconds);
+  }
+  const jobs = (await rechecks()).sort(
+    (a, b) => a.data.scheduledAt - b.data.scheduledAt,
+  );
+  expect(jobs).toHaveLength(3);
+  // All have the same status, so only `since` tells them apart.
+  expect(jobs.map(({ data }) => data.recheck?.status)).toEqual([
+    ...['recovering', 'recovering', 'recovering'],
+  ]);
+  const last = jobs[2]!;
+  const { since } = await theState();
+  expect(last.data.recheck?.since).toBe(since!.getTime());
+  const waitMs = last.data.scheduledAt - since!.getTime();
+  expect(waitMs).toBeGreaterThanOrEqual(600_000);
+  expect(waitMs).toBeLessThanOrEqual(600_001);
+
+  // Don't wait the 10 minutes.
+  for (const job of jobs) await job.promote();
+  await vi.waitFor(async () => {
+    for (const job of jobs) expect(await job.getState()).toBe('completed');
+  });
+
+  const outcomes = await Promise.all(
+    jobs.map(
+      async ({ id }) => (await queue.getJob(id!))?.returnvalue as unknown,
+    ),
+  );
+  expect(outcomes).toEqual(['state_changed', 'state_changed', 'saved']);
+  expect(worker.probed).toHaveLength(6);
+  expect(await db.checkResult.count({ where: { isRecheck: true } })).toBe(1);
+  // Less than 10 minutes have really passed, so it isn't back up yet.
+  expect(await theState()).toMatchObject({ status: 'recovering', since });
+}, 20_000);
+
+test('no re-check of a monitor that was paused meanwhile', async () => {
+  site.status = 500;
+  const run = await addMonitor();
+  await addJobs(queue, [run]);
+  startWorker();
+  await waitForState(run, 'completed');
+  await db.monitor.updateMany({ data: { isActive: false } });
+
+  const [job] = await rechecks();
+  await job!.promote();
+
+  await vi.waitFor(async () => expect(await job!.getState()).toBe('completed'));
+  expect((await queue.getJob(job!.id!))?.returnvalue).toBe('paused');
+  expect(await rows()).toHaveLength(1);
 });

@@ -5,11 +5,17 @@ import { DelayedError, isNotConnectionError, Worker, type Job } from 'bullmq';
 import type { Redis } from 'ioredis';
 import { applyResults } from './apply-results.ts';
 import { runCheck, type CheckParts, type Outcome } from './check.ts';
-import type { Run } from './due-set.ts';
 import { HostLimit } from './host-limit.ts';
 import { describeError, type Log } from './loop.ts';
 import { publishResult } from './publish.ts';
-import { CHECK_QUEUE, type CheckJob } from './queue.ts';
+import {
+  addRecheck,
+  CHECK_QUEUE,
+  runOf,
+  type CheckJob,
+  type CheckQueue,
+  type CheckRun,
+} from './queue.ts';
 import { readCheck, saveResult } from './results.ts';
 import { TimeLimitError } from './time-limit.ts';
 
@@ -62,8 +68,9 @@ export interface CheckWorker {
 export function createCheckParts(
   db: Db,
   redis: Redis,
+  queue: CheckQueue,
   log: Log,
-  onProbe: (run: Run) => void = () => {},
+  onProbe: (run: CheckRun) => void = () => {},
 ): CheckParts {
   return {
     read: (run) => readCheck(db, run),
@@ -71,6 +78,7 @@ export function createCheckParts(
     save: (run, result) => saveResult(db, run, result),
     publish: (row) => publishResult(redis, row),
     apply: (run) => applyResults(db, run),
+    queueRecheck: (run) => addRecheck(queue, run),
     hosts: new HostLimit(redis),
     onProbe,
     log,
@@ -143,7 +151,6 @@ export function startCheckWorker(options: CheckWorkerOptions): CheckWorker {
     job: Job<CheckJob, Outcome>,
     token?: string,
   ): Promise<Outcome> {
-    const { monitorId, scheduledAt } = job.data;
     const check = new AbortController();
     if (givingBack) check.abort(GIVE_BACK);
     const limit = setTimeout(
@@ -157,11 +164,7 @@ export function startCheckWorker(options: CheckWorkerOptions): CheckWorker {
       // The race ends the job even if a part of the check ignores the signal.
       outcome = await Promise.race([
         rejectOnAbort(check.signal),
-        runCheck(
-          { monitorId, scheduledAt: new Date(scheduledAt) },
-          parts,
-          check.signal,
-        ),
+        runCheck(runOf(job.data), parts, check.signal),
       ]);
     } catch (error) {
       if (error !== GIVE_BACK) throw error;
@@ -222,6 +225,7 @@ function noCounts() {
     deleted: 0,
     paused: 0,
     too_old: 0,
+    state_changed: 0,
     host_full: 0,
     database_down: 0,
     redis_down: 0,
