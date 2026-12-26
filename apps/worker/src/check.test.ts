@@ -1,0 +1,291 @@
+import type { CheckResult } from '@vitals/db';
+import type { ProbeResult } from '@vitals/probe';
+import { afterEach, beforeEach, expect, test, vi } from 'vitest';
+import { runCheck, type CheckParts } from './check.ts';
+import type { CheckState } from './results.ts';
+
+const now = new Date('2026-12-25T10:00:00Z');
+const minutesAgo = (minutes: number) => ({
+  monitorId: 7,
+  scheduledAt: new Date(now.getTime() - minutes * 60_000),
+});
+const run = minutesAgo(0);
+
+const down: ProbeResult = {
+  startedAt: now,
+  ok: false,
+  failureReason: 'connection_refused',
+  totalMs: 12,
+  dnsMs: 5,
+  tcpMs: 7,
+  tlsMs: null,
+  ttfbMs: null,
+  statusCode: null,
+  certExpiresAt: null,
+};
+const row: CheckResult = { ...run, ...down };
+
+const ready = (intervalSeconds = 60): CheckState => ({
+  state: 'ready',
+  target: {
+    type: 'http',
+    target: 'http://Example.com/',
+    timeoutMs: 10_000,
+    intervalSeconds,
+  },
+});
+// As the driver reports it when Postgres stops replying.
+const noReply = () => new Error('Query read timeout');
+const never = () => new Promise<never>(() => {});
+
+let calls: string[];
+let stop: AbortController;
+
+beforeEach(() => {
+  vi.useFakeTimers({ now });
+  calls = [];
+  stop = new AbortController();
+});
+afterEach(() => void vi.useRealTimers());
+
+/** Parts that all work. Each call is noted, to check the order. */
+function parts(changes: Partial<CheckParts> = {}) {
+  const all = {
+    read: () => Promise.resolve(ready()),
+    probe: () => Promise.resolve(down),
+    save: () => Promise.resolve(row),
+    publish: () => Promise.resolve(),
+    hosts: {
+      take: () => Promise.resolve('slot'),
+      release: () => Promise.resolve(),
+    },
+    onProbe: () => {},
+    log: { info: vi.fn(), error: vi.fn() },
+    ...changes,
+  };
+  const note = <A extends unknown[], R>(
+    name: string,
+    call: (...args: A) => R,
+  ) =>
+    vi.fn((...args: A) => {
+      calls.push(name);
+      return call(...args);
+    });
+  return {
+    read: note('read', all.read),
+    probe: note('probe', all.probe),
+    save: note('save', all.save),
+    publish: note('publish', all.publish),
+    hosts: {
+      take: note('take', all.hosts.take),
+      release: note('release', all.hosts.release),
+    },
+    onProbe: note('onProbe', all.onProbe),
+    log: all.log,
+  };
+}
+
+const check = (p: CheckParts, r = run) => runCheck(r, p, stop.signal);
+
+test('a site that is down is saved and published', async () => {
+  const p = parts();
+
+  expect(await check(p)).toBe('saved');
+
+  // The slot is given back before saving, which can take much longer.
+  expect(calls).toEqual([
+    'read',
+    'take',
+    'onProbe',
+    'probe',
+    'release',
+    'save',
+    'publish',
+  ]);
+  expect(p.probe).toHaveBeenCalledWith({
+    type: 'http',
+    target: 'http://Example.com/',
+    timeoutMs: 10_000,
+  });
+  expect(p.hosts.take).toHaveBeenCalledWith('example.com');
+  expect(p.hosts.release).toHaveBeenCalledWith('example.com', 'slot');
+  expect(p.publish).toHaveBeenCalledWith(row);
+});
+
+test('if saving fails twice, the same result is saved without a new probe', async () => {
+  const save = vi
+    .fn<CheckParts['save']>()
+    .mockRejectedValueOnce(noReply())
+    .mockRejectedValueOnce(noReply())
+    .mockResolvedValue(row);
+  const p = parts({ save });
+
+  const outcome = check(p);
+  await vi.advanceTimersByTimeAsync(3000);
+
+  expect(await outcome).toBe('saved');
+  expect(p.probe).toHaveBeenCalledTimes(1);
+  expect(save.mock.calls).toEqual([
+    [run, down],
+    [run, down],
+    [run, down],
+  ]);
+  expect(p.publish).toHaveBeenCalledTimes(1);
+});
+
+test('gives up saving after 30 s, and publishes nothing', async () => {
+  const p = parts({ save: () => Promise.reject(noReply()) });
+
+  const failed = expect(check(p)).rejects.toThrow('Query read timeout');
+  await vi.advanceTimersByTimeAsync(30_000);
+
+  await failed;
+  expect(p.probe).toHaveBeenCalledTimes(1);
+  expect(p.publish).not.toHaveBeenCalled();
+});
+
+test('a row that Postgres refuses is not tried again', async () => {
+  const refused = Object.assign(new Error('violates check constraint'), {
+    code: 'P2039',
+  });
+  const p = parts({ save: () => Promise.reject(refused) });
+
+  await expect(check(p)).rejects.toThrow(refused);
+  expect(p.save).toHaveBeenCalledTimes(1);
+});
+
+test.each([
+  ['fails', () => Promise.reject(new Error('Redis is down'))],
+  ['hangs', never],
+])('if publishing %s, the check still counts as saved', async (_, publish) => {
+  const p = parts({ publish });
+
+  const outcome = check(p);
+  await vi.advanceTimersByTimeAsync(5000);
+
+  expect(await outcome).toBe('saved');
+  expect(p.log.error).toHaveBeenCalledWith(
+    expect.stringContaining('monitor 7 saved but not published'),
+  );
+});
+
+test('a run that is already saved is published without a probe', async () => {
+  const p = parts({ read: () => Promise.resolve({ state: 'saved', row }) });
+
+  // However old it is.
+  expect(await check(p, minutesAgo(600))).toBe('already_saved');
+  expect(calls).toEqual(['read', 'publish']);
+  expect(p.publish).toHaveBeenCalledWith(row);
+});
+
+test.each(['paused', 'deleted'] as const)(
+  'a %s monitor is not checked',
+  async (state) => {
+    const p = parts({ read: () => Promise.resolve({ state }) });
+
+    expect(await check(p)).toBe(state);
+    expect(calls).toEqual(['read']);
+  },
+);
+
+test('a monitor deleted during the check publishes nothing', async () => {
+  const p = parts({ save: () => Promise.resolve(null) });
+
+  expect(await check(p)).toBe('deleted');
+  expect(p.publish).not.toHaveBeenCalled();
+});
+
+test.each([
+  { every: 60, late: 2, outcome: 'saved' },
+  { every: 60, late: 2.1, outcome: 'too_old' },
+  { every: 3600, late: 60, outcome: 'saved' },
+  { every: 3600, late: 61, outcome: 'too_old' },
+  { every: 86_400, late: 600, outcome: 'saved' },
+])(
+  'every $every s and $late minutes late: $outcome',
+  async ({ every, late, outcome }) => {
+    const p = parts({ read: () => Promise.resolve(ready(every)) });
+
+    expect(await check(p, minutesAgo(late))).toBe(outcome);
+    if (outcome === 'too_old') expect(calls).toEqual(['read']);
+  },
+);
+
+test('a full host is not probed', async () => {
+  const release = () => Promise.resolve();
+  const p = parts({ hosts: { take: () => Promise.resolve(null), release } });
+
+  expect(await check(p)).toBe('host_full');
+  expect(calls).toEqual(['read', 'take']);
+});
+
+test('an invalid target needs no slot and is still checked', async () => {
+  const p = parts({
+    read: () =>
+      Promise.resolve({
+        state: 'ready',
+        target: {
+          type: 'http',
+          target: 'nonsense',
+          timeoutMs: 1000,
+          intervalSeconds: 60,
+        },
+      }),
+  });
+
+  expect(await check(p)).toBe('saved');
+  expect(p.hosts.take).not.toHaveBeenCalled();
+  expect(p.hosts.release).not.toHaveBeenCalled();
+});
+
+test('a probe that never ends fails the check and frees its slot', async () => {
+  const p = parts({ probe: never });
+
+  const failed = expect(check(p)).rejects.toThrow('did not end within 15 s');
+  await vi.advanceTimersByTimeAsync(14_999);
+  expect(p.hosts.release).not.toHaveBeenCalled();
+  await vi.advanceTimersByTimeAsync(1);
+
+  await failed;
+  expect(p.hosts.release).toHaveBeenCalledTimes(1);
+  expect(p.save).not.toHaveBeenCalled();
+});
+
+test('if the slot can not be given back, the result is still saved', async () => {
+  const p = parts({
+    hosts: {
+      take: () => Promise.resolve('slot'),
+      release: () => Promise.reject(new Error('Redis is down')),
+    },
+  });
+
+  expect(await check(p)).toBe('saved');
+});
+
+test.each([
+  ['refuses', () => Promise.reject(noReply())],
+  ['hangs', never],
+])('nothing is probed while Postgres %s', async (_, read) => {
+  const p = parts({ read });
+
+  const outcome = check(p);
+  await vi.advanceTimersByTimeAsync(15_000);
+
+  expect(await outcome).toBe('database_down');
+  expect(p.probe).not.toHaveBeenCalled();
+});
+
+test('once it is told to stop, it starts no probe', async () => {
+  const p = parts({
+    hosts: {
+      take: () => {
+        stop.abort(new Error('stopping'));
+        return Promise.resolve('slot');
+      },
+      release: () => Promise.resolve(),
+    },
+  });
+
+  await expect(check(p)).rejects.toThrow('stopping');
+  expect(calls).toEqual(['read', 'take', 'release']);
+});

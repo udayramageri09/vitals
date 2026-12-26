@@ -1,0 +1,144 @@
+import type { CheckResult } from '@vitals/db';
+import { targetHost, type ProbeInput, type ProbeResult } from '@vitals/probe';
+import { isConnectionError } from './db-errors.ts';
+import type { Run } from './due-set.ts';
+import type { HostLimit } from './host-limit.ts';
+import { describeError, type Log } from './loop.ts';
+import type { CheckState, CheckTarget } from './results.ts';
+import { retryFor, TimeLimitError, withTimeout } from './time-limit.ts';
+
+const READ_MS = 15_000;
+/** Added to the monitor's own limit, in case the probe doesn't keep to it. */
+const PROBE_EXTRA_MS = 5000;
+const SAVE_MS = 30_000;
+const PUBLISH_MS = 5000;
+/**
+ * A run this late is still checked, even if its interval is shorter. It leaves
+ * time to recover the job of a worker that died.
+ */
+const MIN_TOO_OLD_MS = 2 * 60_000;
+
+export type Outcome =
+  /** Probed now, whether the site is up or down. */
+  | 'saved'
+  /** An earlier job had saved it, so it was only published. */
+  | 'already_saved'
+  | 'deleted'
+  | 'paused'
+  | 'too_old'
+  /** Not probed. Try the same job again soon. */
+  | 'host_full'
+  | 'database_down';
+
+export interface CheckParts {
+  read: (run: Run) => Promise<CheckState>;
+  probe: (input: ProbeInput) => Promise<ProbeResult>;
+  save: (run: Run, result: ProbeResult) => Promise<CheckResult | null>;
+  publish: (row: CheckResult) => Promise<void>;
+  hosts: Pick<HostLimit, 'take' | 'release'>;
+  /** Called just before each probe, so that repeats can be counted. */
+  onProbe: (run: Run) => void;
+  log: Log;
+}
+
+/**
+ * Runs one check. It probes at most once: only reading and saving are tried
+ * again. Throws if the result could not be saved or the probe never ended.
+ * Once the signal is aborted, it starts no probe and tries nothing again.
+ */
+export async function runCheck(
+  run: Run,
+  parts: CheckParts,
+  signal: AbortSignal,
+): Promise<Outcome> {
+  const current = await readState();
+  if (current === null) return 'database_down';
+  switch (current.state) {
+    case 'deleted':
+    case 'paused':
+      return current.state;
+    case 'saved':
+      // The job that saved it may have died before it could publish.
+      await publish(current.row);
+      return 'already_saved';
+  }
+
+  const { target } = current;
+  if (isTooOld(run, target)) return 'too_old';
+  const result = await probeWithSlot(target);
+  if (!result) return 'host_full';
+
+  const row = await retryFor(() => parts.save(run, result), {
+    forMs: SAVE_MS,
+    retryIf: isConnectionError,
+    signal,
+  });
+  if (!row) return 'deleted';
+  await publish(row);
+  return 'saved';
+
+  /** Null if Postgres can't be reached. Nothing has been checked then. */
+  async function readState(): Promise<CheckState | null> {
+    try {
+      return await retryFor(() => parts.read(run), {
+        forMs: READ_MS,
+        retryIf: isConnectionError,
+        signal,
+      });
+    } catch (error) {
+      if (isConnectionError(error) || error instanceof TimeLimitError) {
+        return null;
+      }
+      throw error;
+    }
+  }
+
+  /** Null if the host is full. Holds the slot only while the probe runs. */
+  async function probeWithSlot({
+    type,
+    target,
+    timeoutMs,
+  }: CheckTarget): Promise<ProbeResult | null> {
+    // An invalid target has no host. The probe then says what is wrong.
+    const host = targetHost(type, target);
+    const slot = host === null ? null : await parts.hosts.take(host);
+    if (host !== null && slot === null) return null;
+    try {
+      signal.throwIfAborted();
+      parts.onProbe(run);
+      const limitMs = timeoutMs + PROBE_EXTRA_MS;
+      return await withTimeout(
+        parts.probe({ type, target, timeoutMs }),
+        limitMs,
+        `the probe did not end within ${limitMs / 1000} s`,
+      );
+    } finally {
+      // Saving doesn't wait for this. If it fails, the slot runs out.
+      if (host !== null && slot !== null) {
+        parts.hosts.release(host, slot).catch(() => {});
+      }
+    }
+  }
+
+  /** The row is safe by now, so a failure here must not fail the check. */
+  async function publish(row: CheckResult): Promise<void> {
+    try {
+      await withTimeout(
+        parts.publish(row),
+        PUBLISH_MS,
+        `no answer from Redis in ${PUBLISH_MS / 1000} s`,
+      );
+    } catch (error) {
+      parts.log.error(
+        `Result of monitor ${row.monitorId} saved but not published: ` +
+          describeError(error),
+      );
+    }
+  }
+}
+
+/** A daily monitor may be hours late: its next run is still further away. */
+function isTooOld({ scheduledAt }: Run, target: CheckTarget): boolean {
+  const lateMs = Date.now() - scheduledAt.getTime();
+  return lateMs > Math.max(target.intervalSeconds * 1000, MIN_TOO_OLD_MS);
+}
