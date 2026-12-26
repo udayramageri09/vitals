@@ -4,6 +4,7 @@ import { Redis } from 'ioredis';
 import { startAlertSender } from './alert-sender.ts';
 import { createCheckParts, startCheckWorker } from './check-worker.ts';
 import { readConfig, type Config } from './config.ts';
+import { allowSlowConnections } from './connect-time.ts';
 import { DueSet, runId } from './due-set.ts';
 import { describeError } from './loop.ts';
 import { createOnlineTest } from './online.ts';
@@ -28,6 +29,8 @@ try {
   console.error(describeError(error));
   process.exit(1);
 }
+
+allowSlowConnections();
 
 // The only client for normal queries. The partition job opens one more
 // connection while it runs, because its lock belongs to a connection.

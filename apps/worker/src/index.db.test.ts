@@ -105,6 +105,7 @@ function startWorker(env: {
   ONLINE_CHECK_URLS?: string;
   TELEGRAM_BOT_TOKEN?: string;
   TELEGRAM_API_URL?: string;
+  NODE_OPTIONS?: string;
 }) {
   const worker = spawn(
     process.execPath,
@@ -723,6 +724,29 @@ test('stopping lets a message finish that is being sent', async () => {
     telegram.close();
   }
 }, 30_000);
+
+test('the worker gives each address of Telegram 2 s to connect', async () => {
+  const telegram = await startFakeTelegram();
+  const preload = new URL('../test/print-connect-time.ts', import.meta.url);
+  try {
+    await addMessage();
+    const worker = startWorker({
+      DATABASE_URL: postgresUrl,
+      REDIS_URL: redisUrl,
+      TELEGRAM_BOT_TOKEN: FAKE_TOKEN,
+      TELEGRAM_API_URL: telegram.apiUrl,
+      NODE_OPTIONS: `--import=${preload.href}`,
+    });
+    await vi.waitFor(() => expect(telegram.requests).toHaveLength(1), {
+      timeout: 10_000,
+    });
+
+    expect(worker.output()).toContain('fetch with 2000 ms per address');
+    expect(await worker.stop('SIGTERM')).toMatchObject({ code: 0 });
+  } finally {
+    telegram.close();
+  }
+}, 20_000);
 
 test('without a bot token it says that alerts are off', async () => {
   await addMessage();

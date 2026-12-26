@@ -3,7 +3,7 @@ import type { Db } from '@vitals/db';
 import { TelegramError, type Telegram } from './telegram.ts';
 import { TimeLimitError, withTimeout } from './time-limit.ts';
 
-/** How long the code in the link can be used. */
+/** How long it tries to link a chat. After it, the code is worth nothing. */
 const CODE_MS = 5 * 60_000;
 /** How long one request waits for a message. Then the next one starts. */
 const POLL_MS = 25_000;
@@ -30,23 +30,25 @@ export interface LinkOptions {
 export async function linkTelegram(options: LinkOptions): Promise<void> {
   const { db, telegram, login, print } = options;
   const user = await findUser(db, login);
-  const botName = await telegram.getBotName();
-
   // It is only in this process, so it can't be used again after it ends.
   const code = randomBytes(16).toString('base64url');
-  const codeMs = options.codeMs ?? CODE_MS;
-  const endsAt = Date.now() + codeMs;
+  const endsAt = Date.now() + (options.codeMs ?? CODE_MS);
+  const ask = createAsk(endsAt, options);
+  const botName = await ask(() => telegram.getBotName());
+
   if (user.telegramChatId !== null) {
     print(
       `${login} already has a linked chat. It is replaced only after the ` +
         'new code arrives.',
     );
   }
-  print(`Open this link in Telegram within ${codeMs / 60_000} minutes and`);
-  print('press Start. Whoever opens it gets the alerts:');
+  // Not "within 5 minutes", because some of them may be over by now.
+  const time = new Date(endsAt).toLocaleTimeString('en-GB');
+  print(`Open this link in Telegram before ${time} and press Start.`);
+  print('Whoever opens it gets the alerts:');
   print(`https://t.me/${botName}?start=${code}`);
 
-  const chatId = await waitForCode(code, endsAt, options);
+  const chatId = await waitForCode(code, telegram, ask);
 
   const { count } = await askDb(
     db.user.updateMany({
@@ -85,51 +87,68 @@ async function findUser(db: Db, login: string) {
 /** Returns the ID of the private chat that sent the code in time. */
 async function waitForCode(
   code: string,
-  endsAt: number,
-  { telegram, print, retryMs = RETRY_MS }: LinkOptions,
+  telegram: Telegram,
+  ask: Ask,
 ): Promise<string> {
   let fromId = 0;
-  let isFailing = false;
   for (;;) {
-    const leftMs = endsAt - Date.now();
-    if (leftMs <= 0) throw expired();
-    try {
-      const updates = await withTimeout(
-        telegram.getUpdates(fromId, Math.min(POLL_MS, leftMs)),
-        leftMs,
-        'the code has expired',
-      );
-      // Such as after the computer was asleep.
-      if (Date.now() >= endsAt) throw expired();
-      isFailing = false;
-      for (const { id, message } of updates) {
-        fromId = Math.max(fromId, id + 1);
-        if (message?.isPrivate && message.text === `/start ${code}`) {
-          return message.chatId;
-        }
-        if (message && !message.isPrivate && message.text.includes(code)) {
-          throw new LinkError(
-            'The code was sent in a group, where others can read it, so it ' +
-              'no longer works. Only a private chat can be linked. Run this again.',
-          );
-        }
+    const updates = await ask((leftMs) =>
+      telegram.getUpdates(fromId, Math.min(POLL_MS, leftMs)),
+    );
+    for (const { id, message } of updates) {
+      fromId = Math.max(fromId, id + 1);
+      if (message?.isPrivate && message.text === `/start ${code}`) {
+        return message.chatId;
       }
-    } catch (error) {
-      if (error instanceof TimeLimitError) throw expired();
-      if (!(error instanceof TelegramError)) throw error;
-      const { problem, waitMs, message } = error;
-      if (problem !== 'unknown' && problem !== 'limited') throw error;
-      if (!isFailing) print(`Still waiting, but ${message}`);
-      isFailing = true;
-      const pauseMs = Math.min(waitMs ?? retryMs, endsAt - Date.now());
-      await new Promise((resolve) => setTimeout(resolve, pauseMs));
+      if (message && !message.isPrivate && message.text.includes(code)) {
+        throw new LinkError(
+          'The code was sent in a group, where others can read it, so it ' +
+            'no longer works. Only a private chat can be linked. Run this again.',
+        );
+      }
     }
   }
 }
 
+type Ask = <T>(request: (leftMs: number) => Promise<T>) => Promise<T>;
+
+/**
+ * Returns a function that repeats a request until Telegram gives a clear
+ * answer, but not after `endsAt`. A bad token or a 409 is a clear answer.
+ */
+function createAsk(
+  endsAt: number,
+  { print, retryMs = RETRY_MS }: LinkOptions,
+): Ask {
+  let isSaid = false;
+  return async (request) => {
+    for (;;) {
+      const leftMs = endsAt - Date.now();
+      if (leftMs <= 0) throw expired();
+      try {
+        const answer = await withTimeout(request(leftMs), leftMs, 'too late');
+        // Such as after the computer was asleep.
+        if (Date.now() >= endsAt) throw expired();
+        return answer;
+      } catch (error) {
+        if (error instanceof TimeLimitError) throw expired();
+        if (!(error instanceof TelegramError)) throw error;
+        const { problem, waitMs, message } = error;
+        if (problem !== 'unknown' && problem !== 'limited') throw error;
+        if (!isSaid) {
+          print(`Telegram is slow to reach, still trying: ${message}`);
+        }
+        isSaid = true;
+        const pauseMs = Math.min(waitMs ?? retryMs, endsAt - Date.now());
+        await new Promise((resolve) => setTimeout(resolve, pauseMs));
+      }
+    }
+  };
+}
+
 function expired(): LinkError {
   return new LinkError(
-    'The code has expired, and no chat was linked. Run this again for a new one.',
+    'The 5 minutes are over, and no chat was linked. Run this again for a new code.',
   );
 }
 

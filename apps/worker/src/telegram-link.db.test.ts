@@ -171,14 +171,14 @@ test('the code works once', async () => {
   expect(await chats()).toEqual(['42', '7']);
 
   // The next run gets the old messages again, and ignores them.
-  await expect(link('uday', 300)).rejects.toThrow('has expired');
+  await expect(link('uday', 300)).rejects.toThrow('minutes are over');
   expect(await chats()).toEqual(['42', '7']);
 });
 
 test('without the code it stops when the time is over', async () => {
   const start = performance.now();
   await expect(link('friend', 300)).rejects.toThrow(
-    'The code has expired, and no chat was linked.',
+    'The 5 minutes are over, and no chat was linked.',
   );
 
   expect(performance.now() - start).toBeLessThan(2000);
@@ -187,7 +187,10 @@ test('without the code it stops when the time is over', async () => {
 });
 
 test('a code that arrives after 5 minutes does not count', async () => {
-  // Without codeMs, so with the real time.
+  // Without codeMs, so with the real time. The clock stands still, so the time
+  // that it prints is known.
+  const started = Date.now();
+  const clock = vi.spyOn(Date, 'now').mockReturnValue(started);
   const linked = linkTelegram({
     db,
     telegram: createTelegram({ token: FAKE_TOKEN, apiUrl: telegram.apiUrl }),
@@ -196,14 +199,16 @@ test('a code that arrives after 5 minutes does not count', async () => {
   });
   linked.catch(() => {});
   const code = await readCode();
+  const inFiveMinutes = new Date(started + 5 * 60_000);
+  expect(printed[0]).toContain(
+    `before ${inFiveMinutes.toLocaleTimeString('en-GB')}`,
+  );
   await vi.waitFor(() => expect(requestsOf('getUpdates')).toHaveLength(1));
-  expect(printed.join('\n')).toContain('within 5 minutes');
   // As if the computer was asleep: the clock went on, but no timer did.
-  const now = Date.now();
-  const clock = vi.spyOn(Date, 'now').mockReturnValue(now + 5 * 60_000);
+  clock.mockReturnValue(started + 5 * 60_000);
   try {
     send(`/start ${code}`);
-    await expect(linked).rejects.toThrow('has expired');
+    await expect(linked).rejects.toThrow('minutes are over');
   } finally {
     clock.mockRestore();
   }
@@ -263,9 +268,12 @@ test('says so if the bot can not write to the chat', async () => {
   );
 });
 
-test('a short failure of Telegram does not end the wait', async () => {
+test('unclear answers to getMe and getUpdates are tried again', async () => {
+  answers.getMe = (response) => response.destroy();
   answers.getUpdates = reply(502, { ok: false });
   const linked = link();
+  await vi.waitFor(() => expect(requestsOf('getMe').length).toBeGreaterThan(2));
+  delete answers.getMe;
   const code = await readCode();
   await vi.waitFor(() =>
     expect(requestsOf('getUpdates').length).toBeGreaterThan(2),
@@ -275,8 +283,38 @@ test('a short failure of Telegram does not end the wait', async () => {
   await linked;
 
   expect(await chats()).toEqual(['42', '7']);
-  // Said once, not for each try.
-  expect(printed.filter((line) => line.includes('HTTP 502'))).toHaveLength(1);
+  // Said once, not for each try or for each method.
+  expect(printed.filter((line) => line.includes('slow to reach'))).toEqual([
+    expect.stringMatching(/still trying: could not reach Telegram/),
+  ]);
+});
+
+test.each(['getMe', 'getUpdates'])(
+  'if %s never gets a clear answer, it stops when the time is over',
+  async (method) => {
+    answers[method] = reply(500, { ok: false });
+    const start = performance.now();
+
+    await expect(link('friend', 300)).rejects.toThrow('minutes are over');
+
+    expect(performance.now() - start).toBeGreaterThan(250);
+    expect(performance.now() - start).toBeLessThan(2000);
+    expect(requestsOf(method).length).toBeGreaterThan(2);
+    expect(await chats()).toEqual([null, '7']);
+  },
+);
+
+test.each([
+  ['getMe', 401],
+  ['getMe', 409],
+  ['getUpdates', 401],
+  ['getUpdates', 409],
+])('a clear answer stops it at once: %s, HTTP %i', async (method, status) => {
+  answers[method] = reply(status, { ok: false });
+
+  await expect(link()).rejects.toThrow(`HTTP ${status}`);
+
+  expect(requestsOf(method)).toHaveLength(1);
 });
 
 // From here on, the real script.
@@ -303,7 +341,7 @@ function runScript(args: string[], settings: Record<string, string> = {}) {
   child.stdout.on('data', (data) => (output += String(data)));
   child.stderr.on('data', (data) => (output += String(data)));
   const ended = once(child, 'close').then(() => child.exitCode);
-  return { output: () => output, ended };
+  return { output: () => output, ended, kill: () => child.kill() };
 }
 
 function expectNoSecrets(output: string) {
@@ -329,14 +367,6 @@ test('the script says which database it uses, and links the chat', async () => {
 const echo = { ok: false, description: `/bot${FAKE_TOKEN}/getMe` };
 test.each<[string, string, TelegramReply, string]>([
   ['getMe', '401', reply(401, echo), 'does not know this bot token (HTTP 401)'],
-  ['getMe', '500', reply(500, echo), 'Telegram answered HTTP 500'],
-  ['getMe', 'no reply', (r) => r.destroy(), 'could not reach Telegram'],
-  [
-    'getMe',
-    'the token as the name',
-    reply(200, { ok: true, result: { username: FAKE_TOKEN } }),
-    'broken or incomplete',
-  ],
   ['getUpdates', '401', reply(401, echo), 'does not know this bot token'],
   [
     'getUpdates',
@@ -357,6 +387,51 @@ test.each<[string, string, TelegramReply, string]>([
   },
   20_000,
 );
+
+test.each<[string, string, TelegramReply, string]>([
+  ['getMe', '500', reply(500, echo), 'Telegram answered HTTP 500'],
+  ['getMe', 'no reply', (r) => r.destroy(), 'could not reach Telegram'],
+  [
+    'getMe',
+    'the token as the name',
+    reply(200, { ok: true, result: { username: FAKE_TOKEN } }),
+    'Telegram answered HTTP 200, but the reply was broken or incomplete',
+  ],
+  ['getUpdates', '500', reply(500, echo), 'Telegram answered HTTP 500'],
+])(
+  'the script goes on without showing the token: %s, %s',
+  async (method, _name, answer, message) => {
+    answers[method] = answer;
+    const script = runScript(['uday']);
+    try {
+      await vi.waitFor(
+        () =>
+          expect(script.output()).toContain(
+            `Telegram is slow to reach, still trying: ${message}`,
+          ),
+        { timeout: 10_000 },
+      );
+    } finally {
+      script.kill();
+    }
+    expect(await script.ended).toBeNull(); // It was still running.
+    expectNoSecrets(script.output());
+  },
+  20_000,
+);
+
+test('the script gives each address 2 s to connect', async () => {
+  const preload = new URL('../test/print-connect-time.ts', import.meta.url);
+  const script = runScript(['uday'], {
+    NODE_OPTIONS: `--import=${preload.href}`,
+  });
+  send(`/start ${await readCode(script.output)}`);
+
+  expect(await script.ended).toBe(0);
+  const times = script.output().match(/fetch with .*/g)!;
+  expect(times.length).toBeGreaterThanOrEqual(3);
+  expect(new Set(times)).toEqual(new Set(['fetch with 2000 ms per address']));
+}, 20_000);
 
 test('the script stops without a login, a token or a database', async () => {
   const wrongDb = new URL(url);

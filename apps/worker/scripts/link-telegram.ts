@@ -1,5 +1,6 @@
 import { createDb, databaseLabel } from '@vitals/db';
 import { readTelegram } from '../src/config.ts';
+import { allowSlowConnections } from '../src/connect-time.ts';
 import { describeError } from '../src/loop.ts';
 import { createTelegram } from '../src/telegram.ts';
 import { linkTelegram } from '../src/telegram-link.ts';
@@ -17,6 +18,7 @@ try {
     throw new Error('TELEGRAM_BOT_TOKEN is not set. Add it to .env.');
   }
 
+  allowSlowConnections();
   const db = createDb(DATABASE_URL!);
   await linkTelegram({
     db,
