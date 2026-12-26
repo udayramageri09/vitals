@@ -271,6 +271,8 @@ async function withWorker<T>(
         PATH: process.env.PATH,
         DATABASE_URL: target.url,
         REDIS_URL: redisUrl,
+        // Only schedule. The dummy worker takes the jobs.
+        CHECK_CONCURRENCY: '0',
       },
       stdio: ['ignore', 'pipe', 'pipe'],
     },
@@ -315,7 +317,10 @@ async function withWorker<T>(
   }
 }
 
-/** Gives the monitors the IDs from 1 up, because the database is new. */
+/**
+ * Gives the monitors the IDs from 1 up, because the database is new. They must
+ * never point at a real site: 10,000 monitors would flood it.
+ */
 async function addMonitors() {
   const db = createDb(target.url, { maxConnections: 1 });
   try {
@@ -323,7 +328,7 @@ async function addMonitors() {
       INSERT INTO users (github_id, login) VALUES (1, 'bench')`;
     await db.$executeRaw`
       INSERT INTO monitors (user_id, name, type, target, interval_seconds)
-      SELECT 1, 'Monitor ' || n, 'http', 'https://example.com/' || n,
+      SELECT 1, 'Monitor ' || n, 'http', 'http://127.0.0.1:1/' || n,
         ${size.everySeconds}::int
       FROM generate_series(1, ${size.monitors}::int) AS n`;
   } finally {
