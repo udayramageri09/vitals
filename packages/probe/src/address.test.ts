@@ -1,0 +1,139 @@
+import { expect, test } from 'vitest';
+import { isLocalhostName, isPublicAddress } from './address.ts';
+
+// The first and last address of every blocked range.
+test.each([
+  ['0.0.0.0', '0.255.255.255'],
+  ['10.0.0.0', '10.255.255.255'],
+  ['100.64.0.0', '100.127.255.255'],
+  ['127.0.0.0', '127.255.255.255'],
+  ['168.63.129.16', '168.63.129.16'],
+  ['169.254.0.0', '169.254.255.255'],
+  ['172.16.0.0', '172.31.255.255'],
+  ['192.0.0.0', '192.0.0.255'],
+  ['192.0.2.0', '192.0.2.255'],
+  ['192.88.99.0', '192.88.99.255'],
+  ['192.168.0.0', '192.168.255.255'],
+  ['198.18.0.0', '198.19.255.255'],
+  ['198.51.100.0', '198.51.100.255'],
+  ['203.0.113.0', '203.0.113.255'],
+  ['224.0.0.0', '239.255.255.255'],
+  ['240.0.0.0', '255.255.255.255'],
+  ['::', '1fff:ffff:ffff:ffff:ffff:ffff:ffff:ffff'],
+  ['2001::', '2001:1ff:ffff:ffff:ffff:ffff:ffff:ffff'],
+  ['2001:db8::', '2001:db8:ffff:ffff:ffff:ffff:ffff:ffff'],
+  ['2002::', '2002:ffff:ffff:ffff:ffff:ffff:ffff:ffff'],
+  ['3fff::', '3fff:fff:ffff:ffff:ffff:ffff:ffff:ffff'],
+  ['4000::', 'ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff'],
+])('blocks %s to %s', (first, last) => {
+  expect(isPublicAddress(first)).toBe(false);
+  expect(isPublicAddress(last)).toBe(false);
+});
+
+// The public addresses just before and after those ranges.
+test.each([
+  '1.0.0.0',
+  '9.255.255.255',
+  '11.0.0.0',
+  '100.63.255.255',
+  '100.128.0.0',
+  '126.255.255.255',
+  '128.0.0.0',
+  '168.63.129.15',
+  '168.63.129.17',
+  '169.253.255.255',
+  '169.255.0.0',
+  '172.15.255.255',
+  '172.32.0.0',
+  '191.255.255.255',
+  '192.0.1.0',
+  '192.0.1.255',
+  '192.0.3.0',
+  '192.88.98.255',
+  '192.88.100.0',
+  '192.167.255.255',
+  '192.169.0.0',
+  '198.17.255.255',
+  '198.20.0.0',
+  '198.51.99.255',
+  '198.51.101.0',
+  '203.0.112.255',
+  '203.0.114.0',
+  '223.255.255.255',
+  '2000::',
+  '2000:ffff:ffff:ffff:ffff:ffff:ffff:ffff',
+  '2001:200::',
+  '2001:db7:ffff:ffff:ffff:ffff:ffff:ffff',
+  '2001:db9::',
+  '2001:ffff:ffff:ffff:ffff:ffff:ffff:ffff',
+  '2003::',
+  '3ffe:ffff:ffff:ffff:ffff:ffff:ffff:ffff',
+  '3fff:1000::',
+  '3fff:ffff:ffff:ffff:ffff:ffff:ffff:ffff',
+])('allows %s, next to a blocked range', (ip) => {
+  expect(isPublicAddress(ip)).toBe(true);
+});
+
+test.each(['8.8.8.8', '2606:4700:4700::1111', '2001:4860:4860::8888'])(
+  'allows %s, a real public server',
+  (ip) => {
+    expect(isPublicAddress(ip)).toBe(true);
+  },
+);
+
+test.each([
+  ['169.254.169.254', 'most clouds'],
+  ['100.100.100.200', 'Alibaba'],
+  ['192.0.0.192', 'Oracle'],
+  ['168.63.129.16', 'Azure'],
+  ['fd00:ec2::254', 'AWS'],
+  ['fd20:ce::254', 'Google'],
+])('blocks %s, the metadata of %s', (ip) => {
+  expect(isPublicAddress(ip)).toBe(false);
+});
+
+// Each holds an IPv4 address. Even a public one is blocked in this form.
+test.each([
+  '::ffff:127.0.0.1',
+  '::ffff:7f00:1',
+  '::ffff:169.254.169.254',
+  '::ffff:8.8.8.8',
+  '::127.0.0.1',
+  '64:ff9b::169.254.169.254',
+  '64:ff9b:1::7f00:1',
+  '2002:7f00:1::',
+  '2001:0:7f00:1::1',
+])('blocks %s, an IPv4 address inside IPv6', (ip) => {
+  expect(isPublicAddress(ip)).toBe(false);
+});
+
+test.each(['::1', 'fe80::1', 'fe80::1%eth0', 'fec0::1', 'fc00::1', 'ff02::1'])(
+  'blocks %s, which is not public IPv6',
+  (ip) => {
+    expect(isPublicAddress(ip)).toBe(false);
+  },
+);
+
+test.each(['', 'example.com', 'localhost', '8.8.8', '[::1]', '8.8.8.8:80'])(
+  '%j is not an IP, so it is not public',
+  (value) => {
+    expect(isPublicAddress(value)).toBe(false);
+  },
+);
+
+test.each(['localhost', 'localhost.', 'app.localhost', 'a.b.localhost.'])(
+  '%s is this machine',
+  (host) => {
+    expect(isLocalhostName(host)).toBe(true);
+  },
+);
+
+test.each([
+  'example.com',
+  'localhost.example.com',
+  'mylocalhost',
+  'localhost.localdomain',
+  '.localhost',
+])('%s is not a localhost name', (host) => {
+  expect(isLocalhostName(host)).toBe(false);
+});
