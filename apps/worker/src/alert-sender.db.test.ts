@@ -42,7 +42,12 @@ beforeEach(async () => {
   vi.clearAllMocks();
   await resetDatabase(db);
   await db.user.create({
-    data: { githubId: 1n, login: 'uday', telegramChatId: '42' },
+    data: {
+      githubId: 1n,
+      login: 'uday',
+      telegramChatId: '42',
+      monitorLimit: 60,
+    },
   });
   telegram = await startFakeTelegram();
   accept = telegram.answer;

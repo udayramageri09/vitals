@@ -1,5 +1,6 @@
 import { readFileSync } from 'node:fs';
 import type { RequestListener } from 'node:http';
+import { BlockList } from 'node:net';
 import { afterAll, afterEach, beforeAll, expect, test } from 'vitest';
 import { startDnsServer } from '../test/dns-server.ts';
 import { startHttpServer } from '../test/http-server.ts';
@@ -18,6 +19,8 @@ const soonerCert = readFileSync(
 const ca = [...Object.values(certs), soonerCert];
 
 const sockets = trackSockets();
+const allowLoopback = new BlockList();
+allowLoopback.addSubnet('127.0.0.0', 8);
 
 let dns: Awaited<ReturnType<typeof startDnsServer>>;
 beforeAll(async () => {
@@ -48,7 +51,10 @@ const redirectTo =
     response.writeHead(status, { location }).end();
 
 function run(target: string, type: TargetType = 'http', timeoutMs = 5000) {
-  return probe({ type, target, timeoutMs }, { dnsServers: [dns.address], ca });
+  return probe(
+    { type, target, timeoutMs },
+    { dnsServers: [dns.address], ca, allowLoopback },
+  );
 }
 
 const ms = expect.any(Number) as number;

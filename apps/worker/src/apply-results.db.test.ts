@@ -406,3 +406,56 @@ test('a very long monitor name fits in a message', async () => {
   expect(texts).toHaveLength(2);
   for (const text of texts) expect(text.length).toBeLessThan(4096);
 });
+
+test('a monitor that was always blocked has a state, but no incident or message', async () => {
+  for (const seconds of [0, 30, 60]) {
+    expect(await check(seconds, 'blocked_address')).toMatchObject({
+      status: 'up',
+      since: null,
+      wasUp: false,
+    });
+  }
+
+  expect(await states()).toMatchObject([
+    { status: 'up', wasUp: false, lastScheduledAt: at(60) },
+  ]);
+  expect(await incidents()).toEqual([]);
+  expect(await db.notification.count()).toBe(0);
+  // Every blocked check is still saved, so the reason can be shown.
+  expect(await db.checkResult.count()).toBe(3);
+});
+
+test('a site that worked and is then blocked has one incident and two messages', async () => {
+  await check(0);
+  expect(await states()).toMatchObject([{ wasUp: true }]);
+  for (const seconds of [30, 35, 60]) await check(seconds, 'blocked_address');
+  expect(await incidents()).toMatchObject([
+    { openedAt: at(30), cause: 'blocked_address', closedAt: null },
+  ]);
+
+  for (const seconds of [90, 95]) await check(seconds);
+
+  expect(await incidents()).toMatchObject([
+    { closedAt: at(90), closeReason: 'recovered' },
+  ]);
+  const messages = await db.notification.findMany({ orderBy: { id: 'asc' } });
+  expect(messages.map(({ text }) => text.split('\n').slice(0, 2))).toEqual([
+    [
+      'DOWN: Example (127.0.0.1)',
+      'Reason: the site leads to an address that is not public, so Vitals does not check it',
+    ],
+    ['BACK UP: Example (127.0.0.1)', 'The outage lasted 1 min.'],
+  ]);
+});
+
+test('blocked checks do not close the incident of a site that never worked', async () => {
+  for (const seconds of [0, 5]) await check(seconds, 'connection_refused');
+  const before = await incidents();
+  expect(before).toMatchObject([{ cause: 'connection_refused' }]);
+
+  for (const seconds of [30, 60, 90]) await check(seconds, 'blocked_address');
+
+  expect(await incidents()).toEqual(before);
+  expect(await states()).toMatchObject([{ status: 'down', wasUp: false }]);
+  expect(await db.notification.count()).toBe(1);
+});

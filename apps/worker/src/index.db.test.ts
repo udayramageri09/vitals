@@ -1,6 +1,7 @@
 import { spawn, type ChildProcess } from 'node:child_process';
 import { once } from 'node:events';
 import type { RequestListener } from 'node:http';
+import { createServer, type AddressInfo } from 'node:net';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { createDb } from '@vitals/db';
@@ -56,7 +57,9 @@ beforeEach(async () => {
   await resetDatabase(db);
   await dropPartitions(db);
   // One monitor is due in each second of the 30 s interval.
-  const user = await db.user.create({ data: { githubId: 1n, login: 'uday' } });
+  const user = await db.user.create({
+    data: { githubId: 1n, login: 'uday', monitorLimit: 30 },
+  });
   await db.monitor.createMany({
     data: Array.from({ length: 30 }, () => ({
       userId: user.id,
@@ -96,27 +99,31 @@ async function useOwnSites(): Promise<void> {
   }
 }
 
-/** Starts the real worker process, as npm start does. */
-function startWorker(env: {
-  DATABASE_URL: string;
-  REDIS_URL: string;
-  CHECK_CONCURRENCY?: string;
-  LOG_CHECKS?: string;
-  ONLINE_CHECK_URLS?: string;
-  TELEGRAM_BOT_TOKEN?: string;
-  TELEGRAM_API_URL?: string;
-  NODE_OPTIONS?: string;
-}) {
-  const worker = spawn(
-    process.execPath,
-    [fileURLToPath(new URL('index.ts', import.meta.url))],
-    {
-      env: workerEnv({
-        ONLINE_CHECK_URLS: `http://127.0.0.1:${online.port}/`,
-        ...env,
-      }),
-    },
-  );
+/** What npm start runs. */
+const REAL_WORKER = new URL('index.ts', import.meta.url);
+/** The same, but for sites on this machine. */
+const LOCAL_WORKER = new URL('../test/local-worker.ts', import.meta.url);
+
+/** Starts a worker process. */
+function startWorker(
+  env: {
+    DATABASE_URL: string;
+    REDIS_URL: string;
+    CHECK_CONCURRENCY?: string;
+    LOG_CHECKS?: string;
+    ONLINE_CHECK_URLS?: string;
+    TELEGRAM_BOT_TOKEN?: string;
+    TELEGRAM_API_URL?: string;
+    NODE_OPTIONS?: string;
+  },
+  program = LOCAL_WORKER,
+) {
+  const worker = spawn(process.execPath, [fileURLToPath(program)], {
+    env: workerEnv({
+      ONLINE_CHECK_URLS: `http://127.0.0.1:${online.port}/`,
+      ...env,
+    }),
+  });
   workers.push(worker);
   let output = '';
   const collect = (data: Buffer) => (output += data.toString());
@@ -247,19 +254,125 @@ test('two workers starting together both start cleanly', async () => {
 }, 30_000);
 
 test('exits with an error if a setting is missing', async () => {
-  const worker = startWorker({ DATABASE_URL: '', REDIS_URL: redisUrl });
+  const worker = startWorker(
+    { DATABASE_URL: '', REDIS_URL: redisUrl },
+    REAL_WORKER,
+  );
 
   // No signal: one that arrived early would end it without an exit code.
   expect(await worker.exitCode()).toBe(1);
   await vi.waitFor(() => expect(worker.output()).toContain('DATABASE_URL'));
 }, 15_000);
 
-test('with CHECK_CONCURRENCY=0 it only queues jobs', async () => {
+test.each([
+  'postgresql://user:hunter2@db.example.com/vitals',
+  'postgresql://user:hunter2@127.0.0.1/vitals?host=db.example.com',
+])(
+  'the local worker refuses the database %s',
+  async (url) => {
+    const worker = startWorker({ DATABASE_URL: url, REDIS_URL: redisUrl });
+
+    expect(await worker.exitCode()).toBe(1);
+    await vi.waitFor(() =>
+      expect(worker.output()).toBe(
+        'DATABASE_URL: the local worker only uses a database on this machine.\n',
+      ),
+    );
+  },
+  15_000,
+);
+
+test('the real worker connects to no loopback site, not even for the online test', async () => {
+  // Counts connections, so it would also notice one without a request.
+  let connections = 0;
+  const internal = createServer((socket) => {
+    connections++;
+    socket.destroy();
+  }).listen(0, '127.0.0.1');
+  await once(internal, 'listening');
+  const { port } = internal.address() as AddressInfo;
+  try {
+    await db.monitor.updateMany({
+      data: { target: `http://127.0.0.1:${port}/` },
+    });
+    const worker = startWorker(
+      {
+        DATABASE_URL: postgresUrl,
+        REDIS_URL: redisUrl,
+        LOG_CHECKS: '1',
+        ONLINE_CHECK_URLS: `http://127.0.0.1:${port}/`,
+      },
+      REAL_WORKER,
+    );
+    await vi.waitFor(() => expect(worker.probed().length).toBeGreaterThan(1), {
+      timeout: 15_000,
+    });
+
+    expect(await worker.stop('SIGTERM')).toMatchObject({ code: 0 });
+    expect(worker.output()).toContain('Vitals looks offline');
+    expect(worker.output()).toMatch(/[1-9]\d* vitals_offline/);
+    expect(connections).toBe(0);
+    expect(await db.checkResult.count()).toBe(0);
+  } finally {
+    internal.close();
+  }
+}, 30_000);
+
+test('the local worker still blocks private and metadata addresses', async () => {
+  const redirecting = await startHttpServer((_request, response) => {
+    response.writeHead(302, { location: 'http://169.254.169.254/' }).end();
+  });
+  ownSites.push(redirecting);
+  const targets = [
+    'http://10.0.0.5/',
+    'http://169.254.169.254/latest/meta-data/',
+    `http://127.0.0.1:${redirecting.port}/`,
+  ];
+  for (const { id } of await db.monitor.findMany()) {
+    await db.monitor.update({
+      where: { id },
+      data: { target: targets[id % 3] },
+    });
+  }
   const worker = startWorker({
     DATABASE_URL: postgresUrl,
     REDIS_URL: redisUrl,
-    CHECK_CONCURRENCY: '0',
   });
+  const checkedTargets = async () =>
+    new Set(
+      (await db.checkResult.findMany({ include: { monitor: true } })).map(
+        ({ monitor }) => monitor.target,
+      ),
+    );
+  await vi.waitFor(
+    async () => expect(await checkedTargets()).toEqual(new Set(targets)),
+    { timeout: 20_000, interval: 100 },
+  );
+
+  expect(await worker.stop('SIGTERM')).toMatchObject({ code: 0 });
+  for (const row of await db.checkResult.findMany()) {
+    expect(row).toMatchObject({
+      ok: false,
+      failureReason: 'blocked_address',
+      tcpMs: null,
+      statusCode: null,
+    });
+  }
+  expect(redirecting.paths).not.toHaveLength(0);
+  // None of them ever worked, so this is no outage.
+  expect(await db.incident.count()).toBe(0);
+  expect(await db.checkResult.count({ where: { isRecheck: true } })).toBe(0);
+}, 30_000);
+
+test('with CHECK_CONCURRENCY=0 it only queues jobs', async () => {
+  const worker = startWorker(
+    {
+      DATABASE_URL: postgresUrl,
+      REDIS_URL: redisUrl,
+      CHECK_CONCURRENCY: '0',
+    },
+    REAL_WORKER,
+  );
   await vi.waitFor(
     async () => expect(await queue.getWaitingCount()).toBeGreaterThan(1),
     { timeout: 15_000, interval: 100 },
@@ -544,12 +657,15 @@ test('two workers end the incident of a monitor that is paused while they run', 
 }, 40_000);
 
 test('reports a bot token with a wrong format without showing it', async () => {
-  const worker = startWorker({
-    DATABASE_URL: postgresUrl,
-    REDIS_URL: redisUrl,
-    TELEGRAM_BOT_TOKEN: '123456789:made-up-but-too-short',
-    TELEGRAM_API_URL: 'http://127.0.0.1:1',
-  });
+  const worker = startWorker(
+    {
+      DATABASE_URL: postgresUrl,
+      REDIS_URL: redisUrl,
+      TELEGRAM_BOT_TOKEN: '123456789:made-up-but-too-short',
+      TELEGRAM_API_URL: 'http://127.0.0.1:1',
+    },
+    REAL_WORKER,
+  );
 
   expect(await worker.exitCode()).toBe(1);
   await vi.waitFor(() =>

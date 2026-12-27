@@ -1,6 +1,5 @@
 import { setTimeout as sleep } from 'node:timers/promises';
 import type { Db } from '@vitals/db';
-import { probe } from '@vitals/probe';
 import { DelayedError, isNotConnectionError, Worker, type Job } from 'bullmq';
 import type { Redis } from 'ioredis';
 import { applyResults } from './apply-results.ts';
@@ -68,6 +67,7 @@ export interface CheckPartsOptions {
   db: Db;
   redis: Redis;
   queue: CheckQueue;
+  probe: CheckParts['probe'];
   isOnline: () => Promise<boolean>;
   /** False without a bot token. */
   alertsOn: boolean;
@@ -80,6 +80,7 @@ export function createCheckParts({
   db,
   redis,
   queue,
+  probe,
   isOnline,
   alertsOn,
   log,

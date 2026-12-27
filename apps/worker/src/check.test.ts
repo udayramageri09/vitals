@@ -245,6 +245,29 @@ test('a failure while vitals is offline is not saved', async () => {
   ]);
 });
 
+// A login page or DNS filter can give a private address for every site.
+test.each([
+  [true, 'saved'],
+  [false, 'vitals_offline'],
+])(
+  'a blocked check also asks if we are online (%s: %s)',
+  async (online, outcome) => {
+    const blocked = {
+      ...down,
+      failureReason: 'blocked_address',
+      tcpMs: null,
+    } as const;
+    const p = parts({
+      probe: () => Promise.resolve(blocked),
+      isOnline: () => Promise.resolve(online),
+    });
+
+    expect(await check(p)).toBe(outcome);
+    expect(p.isOnline).toHaveBeenCalledTimes(1);
+    expect(p.save.mock.calls).toEqual(online ? [[run, blocked]] : []);
+  },
+);
+
 test('the online test starts only after the probe has failed', async () => {
   const probed = Promise.withResolvers<ProbeResult>();
   const p = parts({ probe: () => probed.promise });

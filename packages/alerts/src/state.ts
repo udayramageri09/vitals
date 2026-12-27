@@ -9,6 +9,9 @@ const FLAPPING_WINDOW_MS = 30 * MINUTE_MS;
 /** How long a flapping site must stay up before it counts as recovered. */
 export const FLAPPING_RECOVERY_MS = 10 * MINUTE_MS;
 
+/** The probe's reason for an address that it refuses to connect to. */
+const BLOCKED = 'blocked_address';
+
 export type Status = 'up' | 'suspect' | 'down' | 'recovering';
 
 /** The parts of a check result that matter here. */
@@ -37,6 +40,8 @@ export interface AlertState {
   lastClosedAt: Date | null;
   /** True if the current outage began soon after the last one. */
   flapping: boolean;
+  /** True once a check has succeeded. */
+  wasUp: boolean;
 }
 
 /** Each event is one change of an incident, and one message to the user. */
@@ -57,6 +62,7 @@ export const INITIAL_STATE: Readonly<AlertState> = {
   lastScheduledAt: null,
   lastClosedAt: null,
   flapping: false,
+  wasUp: false,
 };
 
 /**
@@ -68,10 +74,18 @@ export function step(state: AlertState, result: Result): Step {
   if (lastScheduledAt && result.scheduledAt <= lastScheduledAt) {
     return { state, event: null };
   }
-  const next = { ...state, lastScheduledAt: result.scheduledAt };
-  return result.ok
-    ? applySuccess(next, result)
-    : applyFailure(next, result, result.failureReason ?? 'unknown');
+  const next = {
+    ...state,
+    lastScheduledAt: result.scheduledAt,
+    wasUp: state.wasUp || result.ok,
+  };
+  if (result.ok) return applySuccess(next, result);
+  // The site never worked, so this is a mistake in the setup, not an outage. An
+  // incident that is open for another reason stays open.
+  if (result.failureReason === BLOCKED && !next.wasUp) {
+    return { state: next, event: null };
+  }
+  return applyFailure(next, result, result.failureReason ?? 'unknown');
 }
 
 /**

@@ -343,11 +343,15 @@ const workers: WorkerProcess[] = [];
 /** Tells the workers that they are online. Not one of the counted sites. */
 let online: Awaited<ReturnType<typeof startHttpServer>>;
 
-/** Starts the real worker, with its log of probes turned on. */
+/** Starts a worker for local sites, with its log of probes turned on. */
 function startWorker(): WorkerProcess {
   const child = spawn(
     process.execPath,
-    [fileURLToPath(new URL('../apps/worker/src/index.ts', import.meta.url))],
+    [
+      fileURLToPath(
+        new URL('../apps/worker/test/local-worker.ts', import.meta.url),
+      ),
+    ],
     {
       env: workerEnv({
         DATABASE_URL: target.url,
@@ -408,7 +412,9 @@ function failIfOneDied(): void {
 /** The database is new, so the IDs start at 1. All targets are local. */
 async function addMonitors(db: Db, sites: FakeTarget): Promise<void> {
   if (!hostFor(1).startsWith('127.')) throw new Error('Not a local target.');
-  const user = await db.user.create({ data: { githubId: 1n, login: 'bench' } });
+  const user = await db.user.create({
+    data: { githubId: 1n, login: 'bench', monitorLimit: size.monitors },
+  });
   await db.monitor.createMany({
     data: Array.from({ length: size.monitors }, (_, i) => ({
       id: i + 1,

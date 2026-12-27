@@ -184,8 +184,6 @@ Two optional settings in `.env`:
 - **A job fails for good if it loses its worker four times.** Its run then has no
   row.
 - **Redirects to another host don't count** towards that host's limit of 5.
-- **Private addresses aren't blocked yet.** See the warning under
-  [Probe](#probe).
 
 ### Measured
 
@@ -371,10 +369,8 @@ node --input-type=module -e "
 "
 ```
 
-> [!WARNING]
-> **The probe doesn't block private addresses yet.** It connects to any
-> address it is given, including `localhost` and your own network. Don't let
-> users choose its targets until the guard planned for module M7 exists.
+It connects only to public addresses. See
+[Blocked addresses](#blocked-addresses).
 
 | Type   | Target                | Stages                               |
 | ------ | --------------------- | ------------------------------------ |
@@ -391,9 +387,60 @@ wasn't reached is `null`.
 - Only a final 2xx status counts as up. The probe follows up to 5 redirects.
 - It sends a `GET` with the User-Agent `Vitals uptime monitor`, and doesn't
   read the page itself. A site that blocks bots may answer 403 and look down.
-- IPv6 addresses need brackets, as in `[::1]:443`.
+- IPv6 addresses need brackets, as in `[2606:4700:4700::1111]:443`.
 
 All the reasons are listed in [`types.ts`](packages/probe/src/types.ts).
+
+## Blocked addresses
+
+Users choose what Vitals connects to, so it refuses every address that isn't on
+the public internet:
+
+- this machine (`localhost`, `127.x`, `::1`) and private networks (`10.x`,
+  `172.16.x` to `172.31.x`, `192.168.x`)
+- link-local addresses and cloud metadata, such as `169.254.169.254`
+- other reserved ranges, and IPv4 addresses written inside IPv6
+
+The full list is in [`address.ts`](packages/probe/src/address.ts).
+
+Every IP in the DNS answer is checked, for all four types and again after each
+redirect. **One bad IP blocks the whole check,** even if the others are public.
+Vitals connects only to IPs that it has checked, and doesn't look the name up
+again in between.
+
+A blocked check is saved with the reason `blocked_address`. What happens next
+depends on the monitor:
+
+| Monitor                         | What a blocked check does                             |
+| ------------------------------- | ----------------------------------------------------- |
+| Never had a successful check    | No incident and no message: the address is a mistake  |
+| Worked before                   | Counts as a failure, so two in a row send an alert    |
+
+About 10 seconds after you pause a monitor, Vitals forgets that it ever worked.
+So if a site becomes private while its monitor is paused, **you get no alert when
+you resume it**.
+
+`npm run worker` can't check sites on your own machine, and no setting changes
+that. The tests and benchmarks use a separate worker for their local sites.
+
+### Not covered
+
+- **The server's own public IP.** It is a public address, so it isn't blocked.
+- **Firewall rules.** They will be a second layer, planned for module M11.
+
+## Monitors per user
+
+A user can have 20 monitors by default, and paused ones count. Postgres refuses
+any more. To change the limit for one user:
+
+```bash
+docker compose exec -T postgres sh -c 'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB"' <<'SQL'
+UPDATE users SET monitor_limit = 50 WHERE github_id = 12345;
+SQL
+```
+
+With a lower limit, users keep the monitors they have, but can't add more until
+they are below it.
 
 ## Stopping the containers
 

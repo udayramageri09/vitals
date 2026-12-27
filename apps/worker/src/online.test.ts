@@ -1,10 +1,11 @@
-import { probe, type ProbeInput, type ProbeResult } from '@vitals/probe';
+import type { ProbeInput, ProbeResult } from '@vitals/probe';
 import { afterEach, expect, test, vi } from 'vitest';
 import {
   startDnsServer,
   type Zone,
 } from '../../../packages/probe/test/dns-server.ts';
 import { startHttpServer } from '../../../packages/probe/test/http-server.ts';
+import { localProbe } from '../test/local-probe.ts';
 import { createOnlineTest } from './online.ts';
 
 const cleanUps: (() => unknown)[] = [];
@@ -29,7 +30,9 @@ function createTest(
 ) {
   const { limitMs, dnsServers } = options;
   const log = { info: vi.fn(), error: vi.fn() };
-  const probeWith = vi.fn((input: ProbeInput) => probe(input, { dnsServers }));
+  const probeWith = vi.fn((input: ProbeInput) =>
+    localProbe(input, { dnsServers }),
+  );
   const isOnline = createOnlineTest({ urls, probe: probeWith, log, limitMs });
   return { isOnline, log, probe: probeWith };
 }
