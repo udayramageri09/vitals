@@ -42,20 +42,26 @@ async function addMonitor(): Promise<number> {
   return id;
 }
 
-/** Saves a failed check and applies it, as a worker does. */
-async function fail(monitorId: number, seconds: number) {
+/** Saves a check and applies it, as a worker does. Without a reason it is up. */
+async function check(
+  monitorId: number,
+  seconds: number,
+  failureReason: string | null = null,
+) {
   const run = { monitorId, scheduledAt: at(seconds) };
   await db.checkResult.create({
     data: {
       ...run,
       startedAt: at(seconds),
       totalMs: 100,
-      ok: false,
-      failureReason: 'tcp_timeout',
+      ok: failureReason === null,
+      failureReason,
     },
   });
   return applyResults(db, run, { alertsOn: true });
 }
+const fail = (monitorId: number, seconds: number) =>
+  check(monitorId, seconds, 'tcp_timeout');
 
 /** A monitor whose site has been down since second 0. */
 async function addDownMonitor(): Promise<number> {
@@ -125,6 +131,24 @@ test('a paused monitor that is only suspect loses its state too', async () => {
   await forgetPaused(db);
 
   expect(await states()).toEqual([]);
+  expect(await incidents()).toEqual([]);
+});
+
+test('a resumed monitor counts as one that never worked', async () => {
+  const id = await addMonitor();
+  expect(await check(id, 0)).toMatchObject({ wasUp: true });
+  await setActive(id, false);
+  await forgetPaused(db);
+  await setActive(id, true);
+
+  // Its site became private during the pause.
+  for (const seconds of [60, 65, 90]) {
+    expect(await check(id, seconds, 'blocked_address')).toMatchObject({
+      status: 'up',
+      wasUp: false,
+    });
+  }
+
   expect(await incidents()).toEqual([]);
 });
 

@@ -58,14 +58,22 @@ function simulate(minutes: number, isUp: (seconds: number) => boolean) {
 test('a site that stays up causes no events', () => {
   const { state, events } = apply([up(0), up(30), up(60)]);
 
-  expect(state).toEqual({ ...INITIAL_STATE, lastScheduledAt: at(60) });
+  expect(state).toEqual({
+    ...INITIAL_STATE,
+    lastScheduledAt: at(60),
+    wasUp: true,
+  });
   expect(events).toEqual([]);
 });
 
 test('one blip causes no alert', () => {
   const { state, events } = apply([up(0), down(30), up(35), up(60)]);
 
-  expect(state).toEqual({ ...INITIAL_STATE, lastScheduledAt: at(60) });
+  expect(state).toEqual({
+    ...INITIAL_STATE,
+    lastScheduledAt: at(60),
+    wasUp: true,
+  });
   expect(events).toEqual([]);
 });
 
@@ -118,6 +126,7 @@ test('recovery causes one event, at the first success', () => {
     ...INITIAL_STATE,
     lastScheduledAt: at(90),
     lastClosedAt: at(30),
+    wasUp: true,
   });
   expect(events.slice(1)).toEqual([{ type: 'closed', closedAt: at(30) }]);
 });
@@ -298,6 +307,92 @@ test('an older result asks for no re-check', () => {
   const { state } = apply([down(60)]);
 
   expect(recheckAt(state, down(30))).toBeNull();
+});
+
+const blocked = (seconds: number) => result(seconds, 'blocked_address');
+
+test('a monitor that was always blocked has no event and no re-check', () => {
+  const all = Array.from({ length: 100 }, (_, i) => blocked(i * 30));
+  let state: AlertState = INITIAL_STATE;
+  for (const one of all) {
+    const next = step(state, one);
+    state = next.state;
+    expect(next.event).toBeNull();
+    expect(recheckAt(state, one)).toBeNull();
+  }
+
+  expect(state).toEqual({ ...INITIAL_STATE, lastScheduledAt: at(99 * 30) });
+});
+
+test.each([
+  ['before', [blocked(0), down(30)]],
+  ['after', [down(0), blocked(5), blocked(30)]],
+])(
+  'a blocked check %s a failure is not the second failure, if it never worked',
+  (_name, results) => {
+    const { state, events } = apply(results);
+
+    expect(events).toEqual([]);
+    expect(state).toMatchObject({ status: 'suspect', reason: 'tcp_timeout' });
+    expect(
+      recheckAt(apply([down(0), blocked(5)]).state, blocked(5)),
+    ).toBeNull();
+  },
+);
+
+test.each([
+  'tcp_timeout',
+  'connection_refused',
+  'dns_not_found',
+  'http_status',
+])('a new site that fails with %s still alerts', (reason) => {
+  const first = down(0, reason);
+  expect(recheckAt(apply([first]).state, first)).toEqual(at(5.1));
+
+  const { events } = apply([first, down(5, reason)]);
+
+  expect(events).toMatchObject([{ type: 'opened', cause: reason }]);
+});
+
+test('real failures of a new site alert, also with a blocked check in between', () => {
+  const { events } = apply([down(0), blocked(5), down(30)]);
+
+  expect(events).toMatchObject([
+    { type: 'opened', openedAt: at(0), cause: 'tcp_timeout' },
+  ]);
+});
+
+test('a site that worked once and is then blocked has an outage', () => {
+  // The success was long ago, and a real outage came in between.
+  const before = [up(0), down(30), down(35), up(60), up(65)];
+  const { state, events } = apply([...before, blocked(7200)]);
+  expect(events).toHaveLength(2);
+  expect(state).toMatchObject({ status: 'suspect', reason: 'blocked_address' });
+  expect(recheckAt(state, blocked(7200))).toEqual(at(7205.1));
+
+  expect(apply([blocked(7205)], state).events).toMatchObject([
+    { type: 'opened', openedAt: at(7200), cause: 'blocked_address' },
+  ]);
+});
+
+test.each([
+  ['never worked', [down(0), down(5)]],
+  ['worked before', [up(0), down(30), down(35)]],
+  ['was about to recover', [down(0), down(5), up(30)]],
+])('blocked checks never close an open incident: %s', (_name, results) => {
+  const before = apply(results);
+  expect(before.events).toHaveLength(1);
+
+  const after = apply([blocked(60), blocked(90), blocked(120)], before.state);
+
+  expect(after.events).toEqual([]);
+  expect(after.state.status).toBe('down');
+});
+
+test('a blocked check does not count as a success', () => {
+  const { state } = apply([blocked(0), blocked(30)]);
+  expect(state.wasUp).toBe(false);
+  expect(apply([down(60), down(65), up(90)], state).state.wasUp).toBe(true);
 });
 
 test('step does not change its input', () => {

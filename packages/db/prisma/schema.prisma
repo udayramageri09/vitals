@@ -114,6 +114,9 @@ model MonitorState {
   lastClosedAt    DateTime?     @map("last_closed_at") @db.Timestamptz(3)
   // True if the current outage began soon after the last one.
   flapping        Boolean       @default(false)
+  // True once a check has succeeded. Until then a blocked address is a mistake
+  // in the setup, not an outage. States from before this column have true.
+  wasUp           Boolean       @default(false) @map("was_up")
 
   monitor Monitor @relation(fields: [monitorId], references: [id], onDelete: Cascade)
 

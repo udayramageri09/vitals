@@ -357,6 +357,9 @@ test('the local worker still blocks private and metadata addresses', async () =>
     });
   }
   expect(redirecting.paths).not.toHaveLength(0);
+  // None of them ever worked, so this is no outage.
+  expect(await db.incident.count()).toBe(0);
+  expect(await db.checkResult.count({ where: { isRecheck: true } })).toBe(0);
 }, 30_000);
 
 test('with CHECK_CONCURRENCY=0 it only queues jobs', async () => {

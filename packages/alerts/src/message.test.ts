@@ -42,9 +42,10 @@ test.each([
   expect(upMessage(site, closed)).toContain(`lasted ${text}.`);
 });
 
-test('says that a private address is not checked', () => {
+// It must be true for a private target and for a redirect to one.
+test('says that a blocked address is not checked', () => {
   expect(downMessage(site, { ...opened, cause: 'blocked_address' })).toContain(
-    'Reason: its address is private, so Vitals does not check it\n',
+    'Reason: the site leads to an address that is not public, so Vitals does not check it\n',
   );
 });
 
