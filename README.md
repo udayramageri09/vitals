@@ -4,8 +4,7 @@ Real-time, latency-aware uptime monitoring with public status pages.
 
 **Status: early development.** Vitals checks sites on a schedule, saves the
 results and sends a Telegram message when a site goes down or comes back. There
-is no API or dashboard yet, so users and monitors have to be added directly in
-the database.
+is no API or dashboard yet, so users and sites are added with a script.
 
 ## What you need
 
@@ -426,7 +425,8 @@ that. The tests and benchmarks use a separate worker for their local sites.
 ### Not covered
 
 - **The server's own public IP.** It is a public address, so it isn't blocked.
-- **Firewall rules.** They will be a second layer, planned for module M11.
+- **A mistake in this check.** On a server, a [firewall](#3-load-the-firewall-and-build)
+  is the second layer. On your own machine there is none.
 
 ## Monitors per user
 
@@ -441,6 +441,169 @@ SQL
 
 With a lower limit, users keep the monitors they have, but can't add more until
 they are below it.
+
+## Deploy
+
+This runs the worker, Postgres and Redis on one server with a fresh **Ubuntu
+24.04**, 2 CPUs and 4 GB of memory. There is no API or website yet, so no port
+needs to be open except SSH. Run everything as a user with `sudo`.
+
+You need a Telegram bot for production, separate from your own one for
+development, and two checks at [Healthchecks.io](https://healthchecks.io): a
+heartbeat that expects a ping every minute, and a backup that expects one every
+day. It sends you an email when the pings stop.
+
+### 1. Prepare the server
+
+Add 2 GB of swap:
+
+```bash
+sudo fallocate -l 2G /swapfile
+sudo chmod 600 /swapfile
+sudo mkswap /swapfile
+sudo swapon /swapfile
+echo '/swapfile none swap sw 0 0' | sudo tee -a /etc/fstab
+```
+
+Install Docker from its official repository:
+
+```bash
+sudo apt-get update
+sudo apt-get install -y ca-certificates cron curl git nftables
+sudo install -m 0755 -d /etc/apt/keyrings
+sudo curl -fsSL https://download.docker.com/linux/ubuntu/gpg -o /etc/apt/keyrings/docker.asc
+sudo chmod a+r /etc/apt/keyrings/docker.asc
+echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/ubuntu $(. /etc/os-release && echo "$VERSION_CODENAME") stable" |
+  sudo tee /etc/apt/sources.list.d/docker.list
+sudo apt-get update
+sudo apt-get install -y docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin
+```
+
+### 2. Get the code and enter the secrets
+
+```bash
+sudo git clone https://github.com/udayramageri09/vitals.git /opt/vitals
+cd /opt/vitals
+sudo deploy/make-env.sh
+```
+
+It asks for the bot token and the two ping URLs, and makes the database password
+itself. Nothing that you type is shown. Only root can read the files. Run all
+later commands in `/opt/vitals` too.
+
+### 3. Load the firewall and build
+
+The firewall must be loaded before the worker starts for the first time. It keeps
+the worker away from private addresses and from the server itself.
+
+```bash
+sudo deploy/install-firewall.sh
+sudo docker compose -f deploy/compose.yml --profile migrate build
+```
+
+### 4. Create the tables and start
+
+```bash
+sudo docker compose -f deploy/compose.yml run --rm migrate
+sudo docker compose -f deploy/compose.yml up -d --wait
+```
+
+### 5. Check the firewall and add the cron jobs
+
+```bash
+sudo deploy/check-firewall.sh
+sudo install -m 644 deploy/vitals-cron /etc/cron.d/vitals
+```
+
+The cron jobs are the heartbeat, every minute, and the backup, every night. The
+first ping comes after the first check of a site. To see their problems, run
+`sudo journalctl -t vitals-heartbeat -t vitals-backup`.
+
+### 6. Add a site and link Telegram
+
+The number is the `id` at `https://api.github.com/users/<login>`. The site must
+pass one check before it is added.
+
+```bash
+sudo docker compose -f deploy/compose.yml exec worker node apps/worker/scripts/add-site.ts 12345 your-login https://example.com "My site"
+sudo docker compose -f deploy/compose.yml exec worker node apps/worker/scripts/link-telegram.ts your-login
+```
+
+The second command prints a link. Whoever opens it and presses Start gets the
+alerts of that user. It works once, for 5 minutes.
+
+### 7. Make a backup and test it
+
+```bash
+sudo deploy/backup.sh
+sudo deploy/restore-test.sh
+```
+
+Backups are in `/var/backups/vitals`. The newest 7 daily ones are kept. The test
+restores the newest one into a throwaway database without a network.
+
+### Update
+
+```bash
+cd /opt/vitals
+sudo deploy/update.sh
+```
+
+It makes a backup, pulls `main`, builds, applies new migrations, starts the new
+version and waits until it has saved a check. It stops at the first problem and
+says what is still running and how to go back. It doesn't undo migrations. Use
+only this for updates.
+
+If you stop the worker yourself, it stays stopped after a reboot. Start it again
+with `sudo docker compose -f deploy/compose.yml up -d`.
+
+### Copy a backup to your laptop
+
+If the server is lost, its backups are too, so copy one regularly. Run this on
+the laptop. It needs an entry called `vitals` for the server in `~/.ssh/config`.
+
+```bash
+mkdir -p -m 700 ~/vitals-backups
+ssh vitals 'sudo sh -c "cd /var/backups/vitals && tar c \$(ls vitals-*.dump | tail -n 1)"' | tar xv -C ~/vitals-backups
+```
+
+The file has the users' chat IDs and sites in it. Keep it outside the repo.
+
+### Move to a new server
+
+1. If the old server still works, stop its cron jobs and its worker, so that
+   nothing is checked or sent twice. Then make a last backup:
+
+   ```bash
+   cd /opt/vitals
+   sudo rm /etc/cron.d/vitals
+   sudo docker compose -f deploy/compose.yml stop worker
+   sudo deploy/backup.sh
+   ```
+
+2. Copy it to your laptop, as above.
+3. Do steps 1 to 3 on the new server.
+4. On the laptop, send the newest backup to the new server, here called
+   `vitals-new`:
+
+   ```bash
+   cd ~/vitals-backups
+   tar c "$(ls vitals-*.dump | tail -n 1)" | ssh vitals-new 'sudo install -d -m 700 /var/backups/vitals && sudo tar xv --no-same-owner -C /var/backups/vitals'
+   ```
+
+5. On the new server, test the backup and restore it. The database must still be
+   empty. If anything fails, nothing is restored.
+
+   ```bash
+   cd /opt/vitals
+   sudo deploy/restore-test.sh
+   sudo docker compose -f deploy/compose.yml up -d --wait postgres
+   sudo sh -c 'cat "$(ls /var/backups/vitals/vitals-*.dump | tail -n 1)"' |
+     sudo docker compose -f deploy/compose.yml exec -T postgres pg_restore -U vitals -d vitals --single-transaction --exit-on-error
+   ```
+
+6. Do steps 4 and 5 on the new server. Redis starts empty, and the worker fills it
+   from the database.
 
 ## Stopping the containers
 
@@ -461,4 +624,5 @@ docker compose down -v  # also deletes the database, for good
 | `packages/probe`  | Checks one site and times each stage (DNS, TCP, TLS, HTTP)          |
 | `packages/alerts` | Decides when a site is down and when to alert, and writes the text  |
 | `packages/db`     | Database schema, migrations, client and partition job               |
+| `deploy`          | Production setup, firewall, backups, updates and cron jobs          |
 | `benchmarks`      | Partition, scheduler and worker benchmarks, and their results       |
