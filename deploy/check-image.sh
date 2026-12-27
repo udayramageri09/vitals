@@ -1,0 +1,79 @@
+#!/usr/bin/env bash
+# Checks that the worker image has what it needs, and no tests or secrets.
+#   deploy/check-image.sh [image]
+set -euo pipefail
+
+image=${1:-vitals-worker}
+failed=0
+
+pass() { echo "ok    $1"; }
+fail() {
+  echo "FAIL  $1"
+  failed=1
+}
+# Fails if the list in $2 has any lines, and shows them.
+expect_none() {
+  if [ -z "$2" ]; then
+    pass "$1"
+  else
+    fail "$1. Found:"
+    sed 's/^/        /' <<<"$2"
+  fi
+}
+
+# As root, so that no folder is skipped.
+all=$(docker run --rm --network none --user 0 --entrypoint find "$image" \
+  / -xdev -not -path '/proc/*' -not -path '/sys/*')
+# Our own files. Packages from npm may have test folders of their own.
+ours=$(grep '^/app/' <<<"$all" | grep -v '^/app/node_modules/' || true)
+
+echo "Image: $image"
+echo "Our files in it:"
+grep -E '/[^/]+\.[^/]+$' <<<"$ours" | grep -v '/generated/' | sort | sed 's/^/  /'
+echo
+
+for file in apps/worker/src/index.ts apps/worker/src/take-due.lua \
+  apps/worker/scripts/link-telegram.ts packages/probe/src/address.ts \
+  packages/db/src/generated/client.ts; do
+  if grep -qxF "/app/$file" <<<"$all"; then
+    pass "has $file"
+  else
+    fail "has no $file"
+  fi
+done
+
+expect_none 'no test folder or test file' \
+  "$(grep -E '/tests?(/|$)|\.test\.ts$' <<<"$ours" || true)"
+# The whole image, not only /app.
+expect_none 'no .env file' "$(grep -E '/\.env[^/]*$' <<<"$all" || true)"
+expect_none 'no notes, benchmarks, deploy files or git history' \
+  "$(grep -E '^/app/(notes|benchmarks|deploy|\.git|CLAUDE\.md)(/|$)' <<<"$all" || true)"
+expect_none 'no development tools' \
+  "$(grep -E '^/app/node_modules/(prisma|vitest|eslint|typescript|react)$' <<<"$all" || true)"
+
+names=$(docker image inspect "$image" \
+  --format '{{range .Config.Env}}{{println .}}{{end}}' | cut -d= -f1)
+expect_none 'no setting of ours is built in' \
+  "$(grep -E 'DATABASE|REDIS|POSTGRES|TELEGRAM|PASSWORD|TOKEN|SECRET' <<<"$names" || true)"
+
+uid=$(docker run --rm --network none --entrypoint id "$image" -u)
+if [ "$uid" != 0 ]; then
+  pass "runs as user $uid, not root"
+else
+  fail 'runs as root'
+fi
+
+# This loads all the code, then stops at the first missing setting.
+output=$(docker run --rm --network none --read-only --cap-drop ALL "$image" 2>&1 || true)
+if [[ $output == 'DATABASE_URL is not set.'* ]]; then
+  pass 'starts, and asks for DATABASE_URL'
+else
+  fail "does not start as expected: $output"
+fi
+
+echo
+if [ "$failed" = 1 ]; then
+  echo 'The image check FAILED.'
+  exit 1
+fi
+echo 'The image check passed.'

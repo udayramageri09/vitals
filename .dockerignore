@@ -1,0 +1,22 @@
+# Nothing gets into a build unless it is listed here. A new file, such as one
+# with a secret, therefore stays out by default.
+*
+
+!package.json
+!package-lock.json
+!apps/*/package.json
+!packages/*/package.json
+
+!packages/db/prisma.config.ts
+!packages/db/prisma
+
+!apps/worker/src
+!apps/worker/scripts
+!packages/*/src
+
+# These rules come last, so they win over the ones above.
+**/test
+**/*.test.ts
+**/.env*
+# Made during the build. The copy on this machine may be out of date.
+packages/db/src/generated
