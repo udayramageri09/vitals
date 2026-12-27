@@ -96,27 +96,31 @@ async function useOwnSites(): Promise<void> {
   }
 }
 
-/** Starts the real worker process, as npm start does. */
-function startWorker(env: {
-  DATABASE_URL: string;
-  REDIS_URL: string;
-  CHECK_CONCURRENCY?: string;
-  LOG_CHECKS?: string;
-  ONLINE_CHECK_URLS?: string;
-  TELEGRAM_BOT_TOKEN?: string;
-  TELEGRAM_API_URL?: string;
-  NODE_OPTIONS?: string;
-}) {
-  const worker = spawn(
-    process.execPath,
-    [fileURLToPath(new URL('index.ts', import.meta.url))],
-    {
-      env: workerEnv({
-        ONLINE_CHECK_URLS: `http://127.0.0.1:${online.port}/`,
-        ...env,
-      }),
-    },
-  );
+/** What npm start runs. */
+const REAL_WORKER = new URL('index.ts', import.meta.url);
+/** The same, but for sites on this machine. */
+const LOCAL_WORKER = new URL('../test/local-worker.ts', import.meta.url);
+
+/** Starts a worker process. */
+function startWorker(
+  env: {
+    DATABASE_URL: string;
+    REDIS_URL: string;
+    CHECK_CONCURRENCY?: string;
+    LOG_CHECKS?: string;
+    ONLINE_CHECK_URLS?: string;
+    TELEGRAM_BOT_TOKEN?: string;
+    TELEGRAM_API_URL?: string;
+    NODE_OPTIONS?: string;
+  },
+  program = LOCAL_WORKER,
+) {
+  const worker = spawn(process.execPath, [fileURLToPath(program)], {
+    env: workerEnv({
+      ONLINE_CHECK_URLS: `http://127.0.0.1:${online.port}/`,
+      ...env,
+    }),
+  });
   workers.push(worker);
   let output = '';
   const collect = (data: Buffer) => (output += data.toString());
@@ -247,19 +251,43 @@ test('two workers starting together both start cleanly', async () => {
 }, 30_000);
 
 test('exits with an error if a setting is missing', async () => {
-  const worker = startWorker({ DATABASE_URL: '', REDIS_URL: redisUrl });
+  const worker = startWorker(
+    { DATABASE_URL: '', REDIS_URL: redisUrl },
+    REAL_WORKER,
+  );
 
   // No signal: one that arrived early would end it without an exit code.
   expect(await worker.exitCode()).toBe(1);
   await vi.waitFor(() => expect(worker.output()).toContain('DATABASE_URL'));
 }, 15_000);
 
+test.each([
+  'postgresql://user:hunter2@db.example.com/vitals',
+  'postgresql://user:hunter2@127.0.0.1/vitals?host=db.example.com',
+])(
+  'the local worker refuses the database %s',
+  async (url) => {
+    const worker = startWorker({ DATABASE_URL: url, REDIS_URL: redisUrl });
+
+    expect(await worker.exitCode()).toBe(1);
+    await vi.waitFor(() =>
+      expect(worker.output()).toBe(
+        'DATABASE_URL: the local worker only uses a database on this machine.\n',
+      ),
+    );
+  },
+  15_000,
+);
+
 test('with CHECK_CONCURRENCY=0 it only queues jobs', async () => {
-  const worker = startWorker({
-    DATABASE_URL: postgresUrl,
-    REDIS_URL: redisUrl,
-    CHECK_CONCURRENCY: '0',
-  });
+  const worker = startWorker(
+    {
+      DATABASE_URL: postgresUrl,
+      REDIS_URL: redisUrl,
+      CHECK_CONCURRENCY: '0',
+    },
+    REAL_WORKER,
+  );
   await vi.waitFor(
     async () => expect(await queue.getWaitingCount()).toBeGreaterThan(1),
     { timeout: 15_000, interval: 100 },
@@ -544,12 +572,15 @@ test('two workers end the incident of a monitor that is paused while they run', 
 }, 40_000);
 
 test('reports a bot token with a wrong format without showing it', async () => {
-  const worker = startWorker({
-    DATABASE_URL: postgresUrl,
-    REDIS_URL: redisUrl,
-    TELEGRAM_BOT_TOKEN: '123456789:made-up-but-too-short',
-    TELEGRAM_API_URL: 'http://127.0.0.1:1',
-  });
+  const worker = startWorker(
+    {
+      DATABASE_URL: postgresUrl,
+      REDIS_URL: redisUrl,
+      TELEGRAM_BOT_TOKEN: '123456789:made-up-but-too-short',
+      TELEGRAM_API_URL: 'http://127.0.0.1:1',
+    },
+    REAL_WORKER,
+  );
 
   expect(await worker.exitCode()).toBe(1);
   await vi.waitFor(() =>

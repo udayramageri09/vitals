@@ -343,11 +343,15 @@ const workers: WorkerProcess[] = [];
 /** Tells the workers that they are online. Not one of the counted sites. */
 let online: Awaited<ReturnType<typeof startHttpServer>>;
 
-/** Starts the real worker, with its log of probes turned on. */
+/** Starts a worker for local sites, with its log of probes turned on. */
 function startWorker(): WorkerProcess {
   const child = spawn(
     process.execPath,
-    [fileURLToPath(new URL('../apps/worker/src/index.ts', import.meta.url))],
+    [
+      fileURLToPath(
+        new URL('../apps/worker/test/local-worker.ts', import.meta.url),
+      ),
+    ],
     {
       env: workerEnv({
         DATABASE_URL: target.url,
