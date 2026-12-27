@@ -9,6 +9,7 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { afterAll, beforeAll, expect, test } from 'vitest';
 import { startSilentServer } from '../test/silent-server.ts';
 import { trackSockets } from '../test/track-sockets.ts';
+import type { CheckedAddress } from './address.ts';
 import { connectTcp } from './tcp.ts';
 
 // Loopback addresses. Only 127.0.0.1 has a working server; on the same port,
@@ -35,7 +36,8 @@ afterAll(async () => {
 const sockets = trackSockets();
 
 function connectWithin(timeoutMs: number, addresses: string[]) {
-  return connectTcp(addresses, port, {
+  // These tests are about connecting. address.test.ts has the check.
+  return connectTcp(addresses as CheckedAddress[], port, {
     signal: AbortSignal.timeout(timeoutMs),
     endsAt: performance.now() + timeoutMs,
   });
@@ -123,7 +125,9 @@ test('tries at most 3 IPs', async () => {
 test('a deadline that has already passed opens no socket', async () => {
   const signal = AbortSignal.abort();
   const options = { signal, endsAt: performance.now() };
-  expect(await connectTcp([working], port, options)).toMatchObject({
+  expect(
+    await connectTcp([working as CheckedAddress], port, options),
+  ).toMatchObject({
     ok: false,
     failureReason: 'tcp_timeout',
   });

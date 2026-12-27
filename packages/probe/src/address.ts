@@ -1,4 +1,8 @@
-import { BlockList, isIP } from 'node:net';
+import { BlockList, isIP, isIPv4 } from 'node:net';
+
+declare const checked: unique symbol;
+// An IP that has passed checkAddresses(). connectTcp() takes nothing else.
+export type CheckedAddress = string & { readonly [checked]: true };
 
 // Never add an IPv6 range for IPv4 addresses (::ffff:0:0/96) to a BlockList:
 // it would then match every plain IPv4 address too.
@@ -50,6 +54,26 @@ export function isPublicAddress(ip: string): boolean {
 // host from parseTarget(), which is lowercase.
 export function isLocalhostName(host: string): boolean {
   return /^(.+\.)?localhost\.?$/.test(host);
+}
+
+// Checks every address, also those that would never be tried. Returns null if
+// even one of them is not public: then none may be used.
+export function checkAddresses(
+  addresses: string[],
+  // For tests only. Has no effect on an address that isn't loopback.
+  allowLoopback?: BlockList,
+): CheckedAddress[] | null {
+  const isAllowed = (ip: string) =>
+    isPublicAddress(ip) || (isLoopback(ip) && isIn(allowLoopback, ip));
+  return addresses.every(isAllowed) ? (addresses as CheckedAddress[]) : null;
+}
+
+function isLoopback(ip: string): boolean {
+  return ip === '::1' || (isIPv4(ip) && ip.startsWith('127.'));
+}
+
+function isIn(list: BlockList | undefined, ip: string): boolean {
+  return list?.check(ip, isIPv4(ip) ? 'ipv4' : 'ipv6') ?? false;
 }
 
 function listOf(

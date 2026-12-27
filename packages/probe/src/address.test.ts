@@ -1,5 +1,6 @@
+import { BlockList } from 'node:net';
 import { expect, test } from 'vitest';
-import { isLocalhostName, isPublicAddress } from './address.ts';
+import { checkAddresses, isLocalhostName, isPublicAddress } from './address.ts';
 
 // The first and last address of every blocked range.
 test.each([
@@ -136,4 +137,35 @@ test.each([
   '.localhost',
 ])('%s is not a localhost name', (host) => {
   expect(isLocalhostName(host)).toBe(false);
+});
+
+test('one address that is not public blocks all of them', () => {
+  const all = ['8.8.8.8', '1.1.1.1', '9.9.9.9'];
+  expect(checkAddresses(all)).toEqual(all);
+  expect(checkAddresses([...all, '10.0.0.5'])).toBeNull();
+  expect(checkAddresses(['10.0.0.5', ...all])).toBeNull();
+});
+
+test('only loopback addresses can be allowed, and only those in the list', () => {
+  const everything = new BlockList();
+  everything.addSubnet('0.0.0.0', 0, 'ipv4');
+  everything.addSubnet('::', 0, 'ipv6');
+  const one = new BlockList();
+  one.addAddress('127.0.0.1');
+
+  for (const ip of ['127.0.0.1', '127.9.9.9', '::1']) {
+    expect(checkAddresses([ip])).toBeNull();
+    expect(checkAddresses([ip], everything)).toEqual([ip]);
+  }
+  for (const ip of [
+    '10.0.0.5',
+    '169.254.169.254',
+    '0.0.0.0',
+    'fd00:ec2::254',
+  ]) {
+    expect(checkAddresses([ip], everything)).toBeNull();
+  }
+  expect(checkAddresses(['127.0.0.1'], one)).toEqual(['127.0.0.1']);
+  expect(checkAddresses(['127.0.0.2'], one)).toBeNull();
+  expect(checkAddresses(['127.0.0.1', '10.0.0.5'], one)).toBeNull();
 });

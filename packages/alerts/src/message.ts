@@ -26,6 +26,7 @@ export interface Closed {
 
 const REASONS: Record<string, string> = {
   invalid_target: 'the address is not valid',
+  blocked_address: 'its address is private, so Vitals does not check it',
   dns_not_found: 'the host name does not exist',
   dns_failed: 'the DNS lookup failed',
   dns_timeout: 'the DNS lookup took too long',

@@ -1,3 +1,4 @@
+import { checkAddresses, isLocalhostName } from './address.ts';
 import { resolveHost } from './dns.ts';
 import { hostHeader, requestHead } from './http.ts';
 import { parseTarget, type ParsedTarget } from './target.ts';
@@ -101,18 +102,24 @@ async function followRedirects(
 async function runHop(
   type: TargetType,
   target: ParsedTarget,
-  { signal, endsAt, dnsServers, ca }: HopOptions,
+  { signal, endsAt, dnsServers, ca, allowLoopback }: HopOptions,
 ): Promise<Hop> {
   const hop = emptyHop(null);
   const { host, port, secure } = target;
+  if (isLocalhostName(host))
+    return { ...hop, failureReason: 'blocked_address' };
 
   const dns = await resolveHost(host, { signal, dnsServers });
   hop.dnsMs = dns.ms;
   if (!dns.ok) return { ...hop, failureReason: dns.failureReason };
+
+  // Before anything else, so that it also covers dns targets. The name is never
+  // looked up again: only the IPs checked here are connected to.
+  const addresses = checkAddresses(dns.addresses, allowLoopback);
+  if (!addresses) return { ...hop, failureReason: 'blocked_address' };
   if (port === null) return hop;
 
-  // Only these IPs are connected to, so M7 can check them here first.
-  const tcp = await connectTcp(dns.addresses, port, { signal, endsAt });
+  const tcp = await connectTcp(addresses, port, { signal, endsAt });
   hop.tcpMs = tcp.ms;
   if (!tcp.ok) return { ...hop, failureReason: tcp.failureReason };
 

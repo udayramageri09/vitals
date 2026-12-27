@@ -1,4 +1,5 @@
 import { connect, isIP, type Socket } from 'node:net';
+import type { CheckedAddress } from './address.ts';
 import type { FailureReason } from './types.ts';
 
 type TcpFailure = Extract<
@@ -23,7 +24,7 @@ const maxAddresses = 3;
 // Tries the addresses in order and returns the first socket that connects.
 // ms includes the failed tries.
 export async function connectTcp(
-  addresses: string[],
+  addresses: CheckedAddress[],
   port: number,
   { signal, endsAt }: TcpOptions,
 ): Promise<TcpResult> {
@@ -46,7 +47,7 @@ export async function connectTcp(
 }
 
 function connectOnce(
-  address: string,
+  address: CheckedAddress,
   port: number,
   signal: AbortSignal,
   limitMs: number,

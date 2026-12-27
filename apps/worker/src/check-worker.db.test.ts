@@ -1,6 +1,5 @@
 import { setTimeout as sleep } from 'node:timers/promises';
 import { createDb, maintainPartitions } from '@vitals/db';
-import { probe } from '@vitals/probe';
 import {
   afterAll,
   afterEach,
@@ -13,6 +12,7 @@ import {
 import { resetDatabase } from '../../../packages/db/test/reset.ts';
 import { testTarget } from '../../../packages/db/test/test-url.ts';
 import { startHttpServer } from '../../../packages/probe/test/http-server.ts';
+import { localProbe } from '../test/local-probe.ts';
 import { checkTestRedisUrl } from '../test/redis-url.ts';
 import { createProxy } from '../test/proxy.ts';
 import { dropPartitions } from '../test/partitions.ts';
@@ -126,7 +126,7 @@ function startWorker({
       db,
       redis,
       queue,
-      probe,
+      probe: localProbe,
       isOnline: () => Promise.resolve(true),
       alertsOn: false,
       log,
@@ -256,7 +256,7 @@ test('a worker that lost its lock leaves the job to its new owner', async () => 
   const heldBack =
     (until: Promise<void>): CheckParts['probe'] =>
     async (input) => {
-      const result = await probe(input);
+      const result = await localProbe(input);
       await until;
       return result;
     };
@@ -331,7 +331,7 @@ test('never more than 5 checks on one host, with two workers', async () => {
   let most = 0;
   const counted: CheckParts['probe'] = async (input) => {
     most = Math.max(most, ++now);
-    const result = await probe(input);
+    const result = await localProbe(input);
     now--;
     return result;
   };
@@ -666,7 +666,11 @@ test('our network fails and comes back, and one site is really down', async () =
   const log = { info: vi.fn(), error: vi.fn() };
   const worker = startWorker({
     changes: {
-      isOnline: createOnlineTest({ urls: [outside.url], probe, log }),
+      isOnline: createOnlineTest({
+        urls: [outside.url],
+        probe: localProbe,
+        log,
+      }),
     },
   });
 

@@ -1,3 +1,5 @@
+import type { BlockList } from 'node:net';
+
 export type TargetType = 'http' | 'tls' | 'dns' | 'tcp';
 
 export interface ProbeInput {
@@ -13,10 +15,15 @@ export interface ProbeOptions {
   dnsServers?: string[];
   // For tests only: certificates (PEM) to trust instead of the usual ones.
   ca?: string[];
+  // For tests only: loopback addresses that may be connected to. Any other
+  // address in this list is still blocked.
+  allowLoopback?: BlockList;
 }
 
 export type FailureReason =
   | 'invalid_target'
+  // An address that isn't on the public internet. Nothing was sent to it.
+  | 'blocked_address'
   | 'dns_not_found'
   | 'dns_failed'
   | 'dns_timeout'

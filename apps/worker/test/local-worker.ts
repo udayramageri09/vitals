@@ -1,6 +1,6 @@
-import { probe } from '@vitals/probe';
 import { isLoopback } from '../src/config.ts';
 import { runWorker } from '../src/run-worker.ts';
+import { localProbe } from './local-probe.ts';
 
 // The worker for tests and benchmarks, whose sites are on this machine. It must
 // never run in production, so it refuses a database anywhere else. A missing
@@ -15,4 +15,4 @@ if (host !== null && !isLoopback(host)) {
   process.exit(1);
 }
 
-runWorker({ probe });
+runWorker({ probe: localProbe });

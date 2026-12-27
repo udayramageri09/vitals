@@ -1,6 +1,7 @@
 import { spawn, type ChildProcess } from 'node:child_process';
 import { once } from 'node:events';
 import type { RequestListener } from 'node:http';
+import { createServer, type AddressInfo } from 'node:net';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { createDb } from '@vitals/db';
@@ -278,6 +279,85 @@ test.each([
   },
   15_000,
 );
+
+test('the real worker connects to no loopback site, not even for the online test', async () => {
+  // Counts connections, so it would also notice one without a request.
+  let connections = 0;
+  const internal = createServer((socket) => {
+    connections++;
+    socket.destroy();
+  }).listen(0, '127.0.0.1');
+  await once(internal, 'listening');
+  const { port } = internal.address() as AddressInfo;
+  try {
+    await db.monitor.updateMany({
+      data: { target: `http://127.0.0.1:${port}/` },
+    });
+    const worker = startWorker(
+      {
+        DATABASE_URL: postgresUrl,
+        REDIS_URL: redisUrl,
+        LOG_CHECKS: '1',
+        ONLINE_CHECK_URLS: `http://127.0.0.1:${port}/`,
+      },
+      REAL_WORKER,
+    );
+    await vi.waitFor(() => expect(worker.probed().length).toBeGreaterThan(1), {
+      timeout: 15_000,
+    });
+
+    expect(await worker.stop('SIGTERM')).toMatchObject({ code: 0 });
+    expect(worker.output()).toContain('Vitals looks offline');
+    expect(worker.output()).toMatch(/[1-9]\d* vitals_offline/);
+    expect(connections).toBe(0);
+    expect(await db.checkResult.count()).toBe(0);
+  } finally {
+    internal.close();
+  }
+}, 30_000);
+
+test('the local worker still blocks private and metadata addresses', async () => {
+  const redirecting = await startHttpServer((_request, response) => {
+    response.writeHead(302, { location: 'http://169.254.169.254/' }).end();
+  });
+  ownSites.push(redirecting);
+  const targets = [
+    'http://10.0.0.5/',
+    'http://169.254.169.254/latest/meta-data/',
+    `http://127.0.0.1:${redirecting.port}/`,
+  ];
+  for (const { id } of await db.monitor.findMany()) {
+    await db.monitor.update({
+      where: { id },
+      data: { target: targets[id % 3] },
+    });
+  }
+  const worker = startWorker({
+    DATABASE_URL: postgresUrl,
+    REDIS_URL: redisUrl,
+  });
+  const checkedTargets = async () =>
+    new Set(
+      (await db.checkResult.findMany({ include: { monitor: true } })).map(
+        ({ monitor }) => monitor.target,
+      ),
+    );
+  await vi.waitFor(
+    async () => expect(await checkedTargets()).toEqual(new Set(targets)),
+    { timeout: 20_000, interval: 100 },
+  );
+
+  expect(await worker.stop('SIGTERM')).toMatchObject({ code: 0 });
+  for (const row of await db.checkResult.findMany()) {
+    expect(row).toMatchObject({
+      ok: false,
+      failureReason: 'blocked_address',
+      tcpMs: null,
+      statusCode: null,
+    });
+  }
+  expect(redirecting.paths).not.toHaveLength(0);
+}, 30_000);
 
 test('with CHECK_CONCURRENCY=0 it only queues jobs', async () => {
   const worker = startWorker(
