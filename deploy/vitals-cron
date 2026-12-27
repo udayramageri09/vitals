@@ -1,0 +1,12 @@
+# The cron jobs of Vitals. Install them with:
+#   sudo install -m 644 deploy/vitals-cron /etc/cron.d/vitals
+# The name there must not have a dot, or cron ignores the file.
+#
+# What they print is in the journal:
+#   sudo journalctl -t vitals-heartbeat -t vitals-backup
+SHELL=/bin/bash
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+MAILTO=""
+
+* * * * * root systemd-cat -t vitals-heartbeat /opt/vitals/deploy/heartbeat.sh
+17 3 * * * root systemd-cat -t vitals-backup bash -c '/opt/vitals/deploy/backup.sh daily && /opt/vitals/deploy/ping.sh BACKUP_PING_URL'
