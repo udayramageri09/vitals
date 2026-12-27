@@ -1,5 +1,6 @@
 export {
   downMessage,
+  reasonText,
   upMessage,
   type Closed,
   type Opened,

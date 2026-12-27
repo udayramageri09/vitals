@@ -1,5 +1,6 @@
 import { randomBytes } from 'node:crypto';
 import type { Db } from '@vitals/db';
+import { databaseProblem } from './db-errors.ts';
 import { TelegramError, type Telegram } from './telegram.ts';
 import { TimeLimitError, withTimeout } from './time-limit.ts';
 
@@ -152,15 +153,10 @@ function expired(): LinkError {
   );
 }
 
-/** Keeps only the code of an error, because the rest can name the user. */
 async function askDb<T>(answer: Promise<T>): Promise<T> {
   try {
     return await answer;
   } catch (error) {
-    const code =
-      error instanceof Error && 'code' in error
-        ? ` (${String(error.code)})`
-        : '';
-    throw new LinkError(`The database can't be used${code}.`);
+    throw new LinkError(databaseProblem(error));
   }
 }

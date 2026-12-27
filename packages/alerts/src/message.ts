@@ -46,6 +46,11 @@ const REASONS: Record<string, string> = {
   too_many_redirects: 'the site redirects too many times',
 };
 
+/** Says in plain words why a check failed. Takes a failure reason. */
+export function reasonText(reason: string): string {
+  return REASONS[reason] ?? shorten(reason, MAX_NAME);
+}
+
 /** The message for an incident that has opened. Plain text. */
 export function downMessage(
   site: Site,
@@ -53,7 +58,7 @@ export function downMessage(
 ): string {
   const lines = [
     `${flapping ? 'DOWN AGAIN' : 'DOWN'}: ${title(site)}`,
-    `Reason: ${REASONS[cause] ?? shorten(cause, MAX_NAME)}`,
+    `Reason: ${reasonText(cause)}`,
     `Since: ${utc(openedAt)}`,
   ];
   if (flapping) {

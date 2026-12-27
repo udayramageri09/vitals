@@ -33,8 +33,8 @@ grep -E '/[^/]+\.[^/]+$' <<<"$ours" | grep -v '/generated/' | sort | sed 's/^/  
 echo
 
 for file in apps/worker/src/index.ts apps/worker/src/take-due.lua \
-  apps/worker/scripts/link-telegram.ts packages/probe/src/address.ts \
-  packages/db/src/generated/client.ts; do
+  apps/worker/scripts/add-site.ts apps/worker/scripts/link-telegram.ts \
+  packages/probe/src/address.ts packages/db/src/generated/client.ts; do
   if grep -qxF "/app/$file" <<<"$all"; then
     pass "has $file"
   else
