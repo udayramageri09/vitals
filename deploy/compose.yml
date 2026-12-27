@@ -1,0 +1,116 @@
+# Production: the worker, Postgres and Redis on one server.
+#
+# No service has "ports", so nothing here can be reached from outside.
+# "docker compose up" never changes the tables: "migrate" is in its own
+# profile, so it runs only when it is named.
+name: vitals-prod
+
+x-defaults: &defaults
+  restart: unless-stopped
+  security_opt: ['no-new-privileges:true']
+  # Old logs are deleted, so they can't fill the disk.
+  logging:
+    driver: json-file
+    options: { max-size: 10m, max-file: '3' }
+
+# With provenance, the same code would give a new image ID at each build, and
+# update.sh compares those IDs.
+x-build: &build
+  context: ..
+  provenance: false
+  sbom: false
+
+services:
+  postgres:
+    <<: *defaults
+    image: postgres:18.7-alpine
+    environment:
+      POSTGRES_USER: vitals
+      # Used only the first time, when the volume is empty.
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?run deploy/make-env.sh first}
+      POSTGRES_DB: vitals
+    networks: [data]
+    volumes:
+      # Postgres 18 keeps its data in a folder below this one.
+      - postgres-data:/var/lib/postgresql
+    healthcheck:
+      # Over TCP: the temporary server used during first-time setup only
+      # listens on the Unix socket, so it can't pass as ready.
+      test: ['CMD', 'pg_isready', '-h', '127.0.0.1', '-U', 'vitals']
+      interval: 5s
+      timeout: 3s
+      retries: 5
+      start_period: 30s
+
+  redis:
+    <<: *defaults
+    image: redis:8.12-alpine
+    # BullMQ needs noeviction: Redis must never delete a job to save memory.
+    # The append-only file keeps the jobs over a restart.
+    command: redis-server --maxmemory-policy noeviction --appendonly yes
+    networks: [data]
+    volumes:
+      - redis-data:/data
+    healthcheck:
+      test: ['CMD', 'redis-cli', 'ping']
+      interval: 5s
+      timeout: 3s
+      retries: 5
+      start_period: 5s
+
+  # docker compose run --rm migrate
+  migrate:
+    <<: *defaults
+    profiles: [migrate]
+    restart: 'no'
+    image: vitals-migrate
+    build:
+      <<: *build
+      target: migrate
+    environment:
+      DATABASE_URL: &database-url postgresql://vitals:${POSTGRES_PASSWORD:?run deploy/make-env.sh first}@postgres:5432/vitals
+    networks: [data]
+    cap_drop: [ALL]
+    depends_on:
+      postgres: { condition: service_healthy }
+
+  worker:
+    <<: *defaults
+    image: vitals-worker
+    build:
+      <<: *build
+      target: worker
+    environment:
+      DATABASE_URL: *database-url
+      REDIS_URL: redis://redis:6379
+      # It may be empty, and then alerts are off.
+      TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN?run deploy/make-env.sh first}
+    networks: [data, out]
+    # Public DNS servers, so no private address has to be allowed for DNS.
+    dns: [1.1.1.1, 8.8.8.8]
+    init: true
+    read_only: true
+    cap_drop: [ALL]
+    # The worker itself takes up to 10 s to stop, which is also Docker's limit.
+    stop_grace_period: 20s
+    depends_on:
+      postgres: { condition: service_healthy }
+      redis: { condition: service_healthy }
+
+# The firewall finds the worker's traffic by these bridge names. Linux allows
+# at most 15 characters.
+networks:
+  # Has no way to the internet.
+  data:
+    internal: true
+    driver_opts:
+      com.docker.network.bridge.name: vitals-data
+  # Only the worker is in it.
+  out:
+    enable_ipv6: true
+    driver_opts:
+      com.docker.network.bridge.name: vitals-out
+
+volumes:
+  postgres-data:
+  redis-data:

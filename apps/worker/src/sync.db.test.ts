@@ -19,15 +19,15 @@ const { url } = testTarget();
 const db = createDb(url);
 const redis = connectTestRedis();
 const dueSet = new DueSet(redis);
-let userId: number;
+
+/** The default limit of a user. */
+const PER_USER = 20;
+let usersAdded = 0;
 
 beforeEach(async () => {
   await resetRedis(redis);
   await resetDatabase(db);
-  const user = await db.user.create({
-    data: { githubId: 1n, login: 'uday', monitorLimit: 5000 },
-  });
-  userId = user.id;
+  usersAdded = 0;
 });
 
 afterAll(async () => {
@@ -40,11 +40,21 @@ const load = () => loadActiveMonitors(db);
 const syncAt = (seconds: number, loader = load) =>
   syncMonitors(loader, dueSet, () => at(seconds));
 
-/** Adds monitors with IDs from 1 up, because each test starts empty. */
+/**
+ * Adds monitors with IDs from 1 up, because each test starts empty. They belong
+ * to many new users: for every monitor, Postgres counts all those of its user,
+ * so thousands for one user would be slow.
+ */
 async function addMonitors(count: number, intervalSeconds = 60) {
+  const users = await db.user.createManyAndReturn({
+    data: Array.from({ length: Math.ceil(count / PER_USER) }, () => ({
+      githubId: ++usersAdded,
+      login: `user-${usersAdded}`,
+    })),
+  });
   await db.monitor.createMany({
-    data: Array.from({ length: count }, () => ({
-      userId,
+    data: Array.from({ length: count }, (_, index) => ({
+      userId: users[Math.floor(index / PER_USER)]!.id,
       name: 'Example',
       type: 'http' as const,
       target: 'https://example.com',

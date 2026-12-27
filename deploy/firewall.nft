@@ -1,0 +1,90 @@
+# The firewall for the worker, a second layer behind the guard in
+# packages/probe. deploy/install-firewall.sh installs it.
+#
+# It touches only its own table. Never add "flush ruleset" here: that would
+# also delete Docker's rules. A drop in this table is final, whatever Docker's
+# rules allow. The rest of the server, such as SSH, is not affected, because
+# every rule matches one of our two bridges.
+#
+# iifname compares the name for each packet, so the bridges don't have to exist
+# yet when this is loaded at boot.
+
+# The first line makes sure that there is a table to delete. nft applies the
+# whole file at once, so there is no moment without rules.
+table inet vitals
+delete table inet vitals
+
+table inet vitals {
+  # The same ranges as in packages/probe/src/address.ts; a test compares them.
+  # Each one counts the packets that it stopped.
+  set blocked4 {
+    type ipv4_addr
+    flags interval
+    counter
+    elements = {
+      0.0.0.0/8,
+      10.0.0.0/8,
+      100.64.0.0/10,
+      127.0.0.0/8,
+      168.63.129.16/32,
+      169.254.0.0/16,
+      172.16.0.0/12,
+      192.0.0.0/24,
+      192.0.2.0/24,
+      192.88.99.0/24,
+      192.168.0.0/16,
+      198.18.0.0/15,
+      198.51.100.0/24,
+      203.0.113.0/24,
+      224.0.0.0/4,
+      240.0.0.0/4
+    }
+  }
+
+  set blocked6 {
+    type ipv6_addr
+    flags interval
+    counter
+    elements = {
+      # Together, these three are everything outside 2000::/3.
+      ::/3,
+      4000::/2,
+      8000::/1,
+      # nft allows no empty line inside a set.
+      2001::/23,
+      2001:db8::/32,
+      2002::/16,
+      3fff::/20
+    }
+  }
+
+  counter host_from_out { packets 0 bytes 0 }
+  counter host_from_data { packets 0 bytes 0 }
+  counter data_to_elsewhere { packets 0 bytes 0 }
+
+  # Packets that the server passes on, to the internet or to a container.
+  chain forward {
+    type filter hook forward priority filter - 10; policy accept;
+
+    # Postgres and Redis. Traffic inside a bridge passes here only if the
+    # kernel module br_netfilter is on.
+    iifname "vitals-data" oifname "vitals-data" accept
+    iifname "vitals-data" counter name data_to_elsewhere drop
+
+    iifname "vitals-out" ip daddr @blocked4 drop
+    iifname "vitals-out" ip6 daddr @blocked6 drop
+  }
+
+  # Packets for the server itself, on any of its addresses.
+  chain input {
+    type filter hook input priority filter - 10; policy accept;
+
+    iifname != { "vitals-out", "vitals-data" } accept
+    # Replies, if the server itself connected to a container.
+    ct state established,related accept
+    # How a container finds its IPv6 gateway. Without it, IPv6 stops working.
+    icmpv6 type { nd-router-solicit, nd-neighbor-solicit, nd-neighbor-advert } accept
+    iifname "vitals-out" counter name host_from_out drop
+    iifname "vitals-data" counter name host_from_data drop
+  }
+}

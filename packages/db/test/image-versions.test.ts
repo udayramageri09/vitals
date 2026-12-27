@@ -18,14 +18,31 @@ function readRepoFile(path: string): string {
 }
 
 test.each(['postgres', 'redis'])(
-  'CI uses the same %s image as Compose',
+  'CI and production use the same %s image as development',
   (service) => {
-    const compose = imageOf(service, readRepoFile('docker-compose.yml'));
+    const development = imageOf(service, readRepoFile('docker-compose.yml'));
     const ci = imageOf(service, readRepoFile('.github/workflows/ci.yml'));
+    const production = imageOf(service, readRepoFile('deploy/compose.yml'));
 
-    expect(ci).toBe(compose);
+    expect(ci).toBe(development);
+    expect(production).toBe(development);
   },
 );
+
+test('the production images use the Node version in .nvmrc', () => {
+  const dockerfile = readRepoFile('Dockerfile');
+  const versions = [...dockerfile.matchAll(/^FROM node:([\d.]+)/gm)].map(
+    (match) => match[1],
+  );
+
+  expect(versions).toEqual([readRepoFile('.nvmrc').trim()]);
+});
+
+test('production publishes no ports', () => {
+  const compose = readRepoFile('deploy/compose.yml');
+
+  expect(compose).not.toMatch(/^\s*['"]?(ports|network_mode)['"]?\s*:/m);
+});
 
 test.each([
   ['no image at all', 'services:\n'],

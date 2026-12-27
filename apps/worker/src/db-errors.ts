@@ -28,6 +28,13 @@ export function isConnectionError(error: unknown): boolean {
   return POSTGRES_CODES.test(postgresCode(error) ?? '');
 }
 
+/** For a person to read. Only the code, because the rest can name a user. */
+export function databaseProblem(error: unknown): string {
+  const code =
+    error instanceof Error && 'code' in error ? ` (${String(error.code)})` : '';
+  return `The database can't be used${code}.`;
+}
+
 /** Prisma keeps the code from Postgres deep inside its own error. */
 function postgresCode(error: Error): string | undefined {
   const { meta } = error as {
