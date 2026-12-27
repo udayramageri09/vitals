@@ -17,8 +17,6 @@ main() {
   # Git creates files with this. With 077, the worker couldn't read its code.
   umask 022
   export GIT_TERMINAL_PROMPT=0
-  # Without this, the same code would give a new image ID at each build.
-  export BUILDX_NO_DEFAULT_ATTESTATIONS=1
 
   case "$*" in
     '')

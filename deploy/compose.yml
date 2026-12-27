@@ -13,6 +13,13 @@ x-defaults: &defaults
     driver: json-file
     options: { max-size: 10m, max-file: '3' }
 
+# With provenance, the same code would give a new image ID at each build, and
+# update.sh compares those IDs.
+x-build: &build
+  context: ..
+  provenance: false
+  sbom: false
+
 services:
   postgres:
     <<: *defaults
@@ -57,7 +64,9 @@ services:
     profiles: [migrate]
     restart: 'no'
     image: vitals-migrate
-    build: { context: .., target: migrate }
+    build:
+      <<: *build
+      target: migrate
     environment:
       DATABASE_URL: &database-url postgresql://vitals:${POSTGRES_PASSWORD:?run deploy/make-env.sh first}@postgres:5432/vitals
     networks: [data]
@@ -68,7 +77,9 @@ services:
   worker:
     <<: *defaults
     image: vitals-worker
-    build: { context: .., target: worker }
+    build:
+      <<: *build
+      target: worker
     environment:
       DATABASE_URL: *database-url
       REDIS_URL: redis://redis:6379
