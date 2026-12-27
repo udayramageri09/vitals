@@ -24,7 +24,9 @@ let userId: number;
 beforeEach(async () => {
   await resetRedis(redis);
   await resetDatabase(db);
-  const user = await db.user.create({ data: { githubId: 1n, login: 'uday' } });
+  const user = await db.user.create({
+    data: { githubId: 1n, login: 'uday', monitorLimit: 5000 },
+  });
   userId = user.id;
 });
 

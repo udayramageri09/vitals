@@ -19,6 +19,9 @@ datasource db {
 //                                        incident per monitor
 //   incidents_close_reason_check         only a closed incident has a reason
 //   users_telegram_chat_id_check         a whole number, may be negative
+//   users_monitor_limit_check            monitor_limit is 0 or more
+//   monitors_limit_trigger               no user goes over monitor_limit by a
+//                                        new or moved monitor
 //   monitor_states_since_check           since is set only while suspect or
 //                                        recovering
 //   monitor_states_reason_check          reason is set only while suspect
@@ -70,6 +73,8 @@ model User {
   login          String
   // Null means no alerts. Text, because JSON can't hold a BigInt.
   telegramChatId String?  @map("telegram_chat_id")
+  // The most monitors this user may have, paused ones included.
+  monitorLimit   Int      @default(20) @map("monitor_limit")
   createdAt      DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
 
   monitors Monitor[]

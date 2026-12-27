@@ -57,7 +57,9 @@ beforeEach(async () => {
   await resetDatabase(db);
   await dropPartitions(db);
   // One monitor is due in each second of the 30 s interval.
-  const user = await db.user.create({ data: { githubId: 1n, login: 'uday' } });
+  const user = await db.user.create({
+    data: { githubId: 1n, login: 'uday', monitorLimit: 30 },
+  });
   await db.monitor.createMany({
     data: Array.from({ length: 30 }, () => ({
       userId: user.id,

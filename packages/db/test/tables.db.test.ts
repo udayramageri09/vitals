@@ -64,6 +64,7 @@ test('the rules that Prisma cannot express are in the database', async () => {
     { name: 'monitors_interval_check' },
     { name: 'monitors_timeout_check' },
     { name: 'notifications_one_end_check' },
+    { name: 'users_monitor_limit_check' },
     { name: 'users_telegram_chat_id_check' },
   ]);
   expect(partialIndexes).toEqual([

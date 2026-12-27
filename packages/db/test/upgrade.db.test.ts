@@ -3,7 +3,11 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { expect, test, vi } from 'vitest';
-import { createDb, maintainPartitions } from '../src/index.ts';
+import {
+  createDb,
+  isMonitorLimitError,
+  maintainPartitions,
+} from '../src/index.ts';
 import { dropDatabase, recreateDatabase } from './global-setup.ts';
 import { runPrisma, schemaDiff } from './prisma.ts';
 import { checkTestUrl, testTarget, type TestTarget } from './test-url.ts';
@@ -11,6 +15,7 @@ import { checkTestUrl, testTarget, type TestTarget } from './test-url.ts';
 const prismaDir = fileURLToPath(new URL('../prisma', import.meta.url));
 const ALERT_TABLES = '_add_alert_tables';
 const WAS_UP = '_add_was_up';
+const MONITOR_LIMIT = '_limit_monitors_per_user';
 
 /** Applies only the migrations that came before the one with this name. */
 async function migrateUntil(name: string, target: TestTarget): Promise<void> {
@@ -145,6 +150,36 @@ test('monitors that already have a state count as having worked, new ones do not
       { monitorId: 2, status: 'down', wasUp: true },
       { monitorId: 3, status: 'up', wasUp: false },
     ]);
+    expect(await schemaDiff(target)).toContain('This is an empty migration');
+  } finally {
+    await db.$disconnect();
+    await dropDatabase(target);
+  }
+}, 60_000);
+
+test('a user who already has more than 20 monitors keeps them', async () => {
+  const url = new URL(testTarget().url);
+  url.pathname = '/vitals_upgrade_test';
+  const target = checkTestUrl(url.href);
+  await recreateDatabase(target);
+  const db = createDb(target.url);
+  try {
+    await migrateUntil(MONITOR_LIMIT, target);
+    await db.$executeRaw`
+      INSERT INTO users (github_id, login) VALUES (1, 'uday')`;
+    const addMonitors = (count: number) => db.$executeRaw`
+      INSERT INTO monitors (user_id, name, type, target)
+      SELECT 1, 'Example ' || n, 'http', 'https://example.com'
+      FROM generate_series(1, ${count}::int) AS n`;
+    await addMonitors(25);
+
+    await runPrisma(['migrate', 'deploy'], target);
+
+    expect(await db.user.findMany()).toMatchObject([{ monitorLimit: 20 }]);
+    await db.monitor.updateMany({ data: { isActive: false } });
+    expect(await db.monitor.count({ where: { isActive: false } })).toBe(25);
+    await expect(addMonitors(1)).rejects.toSatisfy(isMonitorLimitError);
+    expect(await db.monitor.count()).toBe(25);
     expect(await schemaDiff(target)).toContain('This is an empty migration');
   } finally {
     await db.$disconnect();

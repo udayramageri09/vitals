@@ -327,7 +327,8 @@ async function addMonitors() {
   const db = createDb(target.url, { maxConnections: 1 });
   try {
     await db.$executeRaw`
-      INSERT INTO users (github_id, login) VALUES (1, 'bench')`;
+      INSERT INTO users (github_id, login, monitor_limit)
+      VALUES (1, 'bench', ${size.monitors}::int)`;
     await db.$executeRaw`
       INSERT INTO monitors (user_id, name, type, target, interval_seconds)
       SELECT 1, 'Monitor ' || n, 'http', 'http://127.0.0.1:1/' || n,
