@@ -411,6 +411,37 @@ test('stopping during slow checks gives them back to the queue', async () => {
   );
 }, 40_000);
 
+test('ends after 10 s if Redis goes down while it stops during slow checks', async () => {
+  const proxy = await createProxy(new URL(redisUrl));
+  await proxy.up();
+  siteHangs = true;
+  try {
+    const worker = startWorker({
+      DATABASE_URL: postgresUrl,
+      REDIS_URL: proxy.url,
+    });
+    await vi.waitFor(() => expect(server.paths.length).toBeGreaterThan(0), {
+      timeout: 15_000,
+    });
+
+    const stopped = worker.stop('SIGTERM');
+    await vi.waitFor(() =>
+      expect(worker.output()).toContain('Stopping (SIGTERM).'),
+    );
+    await proxy.down();
+    const { code, ms } = await stopped;
+
+    // It can't give the checks back, so their locks have to run out.
+    expect(code).toBe(1);
+    expect(ms).toBeLessThan(11_500);
+    expect(worker.output()).toContain('Not stopped after 10 s, so exiting.');
+    expect(worker.output()).not.toMatch(/unhandled/i);
+  } finally {
+    siteHangs = false;
+    await proxy.down();
+  }
+}, 40_000);
+
 // With the real lock times, so this one is slow.
 test('a killed and a frozen worker lose no check', async () => {
   // On one host, one worker could take all slots and the other get no check.

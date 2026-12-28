@@ -1,6 +1,13 @@
 import { setTimeout as sleep } from 'node:timers/promises';
 import type { Db } from '@vitals/db';
-import { DelayedError, isNotConnectionError, Worker, type Job } from 'bullmq';
+import {
+  DelayedError,
+  isNotConnectionError,
+  Worker,
+  type Job,
+  type Processor,
+  type WorkerOptions,
+} from 'bullmq';
 import type { Redis } from 'ioredis';
 import { applyResults } from './apply-results.ts';
 import { runCheck, type CheckParts, type Outcome } from './check.ts';
@@ -16,7 +23,7 @@ import {
   type CheckRun,
 } from './queue.ts';
 import { readCheck, saveResult } from './results.ts';
-import { TimeLimitError } from './time-limit.ts';
+import { TimeLimitError, withTimeout } from './time-limit.ts';
 
 const SUMMARY_MS = 60_000;
 /** While Postgres, Redis or the internet can't be reached. */
@@ -26,6 +33,8 @@ const OUTAGE_RETRY_MS = 5000;
  * the second time. Checks that get too late are still dropped as "too old".
  */
 const MAX_STALLED = 3;
+/** The longest a stop waits to wake another worker. */
+const WAKE_MS = 1000;
 /** Why a check is stopped when the worker shuts down. */
 const GIVE_BACK = new Error('The worker is stopping.');
 
@@ -100,6 +109,49 @@ export function createCheckParts({
   };
 }
 
+/**
+ * BullMQ's wait for a new job can end after close() was called, and it then
+ * still asks Redis for a job. That could be the one that was just given back.
+ *
+ * This uses internals of BullMQ: moveToActive(), disconnectBlocking() and the
+ * marker. So package.json pins its exact version. Run the stop tests in
+ * check-worker.db.test.ts before changing it.
+ */
+class StoppableWorker extends Worker<CheckJob, Outcome> {
+  stopping = false;
+  private readonly redis: Redis;
+
+  constructor(
+    redis: Redis,
+    process: Processor<CheckJob, Outcome>,
+    options: Omit<WorkerOptions, 'connection'>,
+  ) {
+    super(CHECK_QUEUE, process, { ...options, connection: redis });
+    this.redis = redis;
+  }
+
+  protected override async moveToActive(
+    token: string,
+    name?: string,
+  ): Promise<Job<CheckJob, Outcome>> {
+    if (!this.stopping) return await super.moveToActive(token, name);
+    // BullMQ also returns undefined if there is no job, but its type doesn't
+    // say so.
+    return undefined as unknown as Job<CheckJob, Outcome>;
+  }
+
+  /**
+   * Call it after close(). Redis wakes one waiting worker with a marker, and
+   * this worker may have taken it. The others could then need 5 s to see a job
+   * or a re-check that is due. One marker too many does no harm.
+   */
+  async wakeAnother(): Promise<void> {
+    // Once this has ended, this worker can't take the new marker itself.
+    await this.backend.disconnectBlocking();
+    await this.redis.zadd(this.toKey('marker'), 0, '0');
+  }
+}
+
 /** Takes jobs from the queue and checks them, many at the same time. */
 export function startCheckWorker(options: CheckWorkerOptions): CheckWorker {
   const { connection, parts, concurrency, log } = options;
@@ -111,8 +163,7 @@ export function startCheckWorker(options: CheckWorkerOptions): CheckWorker {
   let givingBack = false;
   let counts = noCounts();
 
-  const worker = new Worker<CheckJob, Outcome>(CHECK_QUEUE, processJob, {
-    connection,
+  const worker = new StoppableWorker(connection, processJob, {
     concurrency,
     lockDuration: lockMs,
     stalledInterval: stalledMs,
@@ -136,13 +187,17 @@ export function startCheckWorker(options: CheckWorkerOptions): CheckWorker {
   return {
     bullWorker: worker,
     async stop() {
+      worker.stopping = true;
       const grace = setTimeout(() => {
         givingBack = true;
         for (const check of running) check.abort(GIVE_BACK);
       }, graceMs);
       try {
-        if (connection.status === 'ready') await worker.close();
-        else await stopWithoutRedis();
+        if (connection.status === 'ready') {
+          await Promise.all([worker.close(), wakeAnother()]);
+        } else {
+          await stopWithoutRedis();
+        }
       } finally {
         clearTimeout(grace);
         clearInterval(summary);
@@ -150,6 +205,15 @@ export function startCheckWorker(options: CheckWorkerOptions): CheckWorker {
       }
     },
   };
+
+  /** Redis may be gone by now, so this never fails or holds up the stop. */
+  async function wakeAnother(): Promise<void> {
+    try {
+      await withTimeout(worker.wakeAnother(), WAKE_MS, 'no answer from Redis');
+    } catch {
+      // The other workers look by themselves within 5 s.
+    }
+  }
 
   /**
    * Without Redis, close() would wait until it is back. Results can still be
