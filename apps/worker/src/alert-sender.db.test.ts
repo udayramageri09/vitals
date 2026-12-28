@@ -232,7 +232,31 @@ test('Telegram is down during a whole outage: both messages arrive later, in ord
 
   expect(titles()).toEqual(['DOWN', 'BACK UP']);
   expect(received()[1]!.text).toContain('The outage lasted 1 min.');
-  expect(log.info).toHaveBeenCalledWith('Alerts can be sent again.');
+  // Not checked here: "Alerts can be sent again." Only a sender that had
+  // trouble logs it, and the other one may have sent both messages.
+});
+
+test('one sender logs that alerts can not be sent, and later that they can', async () => {
+  telegram.answer = (response) => response.destroy();
+  startSender();
+  await addMessage('hello');
+  await vi.waitFor(() =>
+    expect(log.error).toHaveBeenCalledWith(
+      expect.stringMatching(/^Alerts can't be sent, trying again: /),
+    ),
+  );
+  expect(log.info).not.toHaveBeenCalled();
+
+  telegram.requests.length = 0;
+  telegram.answer = accept;
+  await waitForDone();
+
+  expect(received().map(({ text }) => text)).toEqual(['hello']);
+  // It is logged just after the message was saved as sent.
+  await vi.waitFor(
+    () => expect(log.info.mock.calls).toEqual([['Alerts can be sent again.']]),
+    { timeout: 2000 },
+  );
 });
 
 test('"back up" waits for "down" even if the user has changed the chat', async () => {
