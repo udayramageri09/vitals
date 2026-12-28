@@ -28,7 +28,7 @@ import { HostLimit } from './host-limit.ts';
 import { createOnlineTest } from './online.ts';
 import { forgetPaused } from './paused.ts';
 import { RESULTS_CHANNEL } from './publish.ts';
-import { addJobs, createCheckQueue } from './queue.ts';
+import { addJobs, addRecheck, createCheckQueue } from './queue.ts';
 import { TimeLimitError } from './time-limit.ts';
 
 const url = testTarget().url;
@@ -430,6 +430,257 @@ test('stopping gives back a slow check, and another worker finishes it', async (
   await waitForState(run, 'completed');
   expect(await rows()).toHaveLength(1);
 });
+
+/**
+ * BullMQ's connection to Redis, which it doesn't export a type for. The tests
+ * below hold back its calls, to get an order that rarely happens by itself.
+ */
+interface Backend {
+  moveToActive(...args: unknown[]): Promise<unknown>;
+  waitForJob(seconds: number): Promise<unknown>;
+  disconnectBlocking(wait?: boolean): Promise<void>;
+}
+const backendOf = ({ bullWorker }: ReturnType<typeof startWorker>) =>
+  (bullWorker as unknown as { backend: Backend }).backend;
+/** Until this many workers wait in Redis for a job ("b" is "blocked"). */
+const waitForWaiting = (count: number) =>
+  vi.waitFor(
+    async () => {
+      const clients = String(await redis.client('LIST'));
+      const waiting = clients
+        .split('\n')
+        .filter((line) => / flags=\w*b\w* db=15 .* cmd=bzpopmin /.test(line));
+      expect(waiting).toHaveLength(count);
+    },
+    { timeout: 3000, interval: 10 },
+  );
+const LONG_LOCKS = { lockMs: 60_000, stalledMs: 60_000 };
+
+test('a wait for a job that ends after the give-back takes no job', async () => {
+  const run = await addMonitor();
+  await addJobs(queue, [run]);
+  const stopping = startWorker({
+    changes: { probe: never },
+    times: LONG_LOCKS,
+  });
+  const backend = backendOf(stopping);
+  const waitForJob = backend.waitForJob.bind(backend);
+  const givenBack = Promise.withResolvers<void>();
+  let heldBack = 0;
+  backend.waitForJob = async (seconds) => {
+    const marker = await waitForJob(seconds);
+    heldBack++;
+    await givenBack.promise;
+    return marker;
+  };
+  await vi.waitFor(() => expect(stopping.probed).toHaveLength(1));
+  await vi.waitFor(() => expect(heldBack).toBe(1));
+  const later = {
+    monitorId: run.monitorId,
+    scheduledAt: new Date(Date.now() + 60_000),
+    recheck: { status: 'suspect' as const, since: new Date() },
+  };
+  await addRecheck(queue, later);
+
+  const stopped = stopping.stop();
+  await waitForState(run, 'delayed');
+  // So that the late request is made in a later millisecond than the give-back.
+  await sleep(20);
+  givenBack.resolve();
+  await stopped;
+
+  expect(stopping.log.info).toHaveBeenCalledWith(
+    expect.stringContaining('1 given_back, 0 failed'),
+  );
+  expect(stopping.probed).toEqual([runId(run)]);
+  expect(await stateOf(run)).toBe('delayed');
+
+  const other = startWorker({ times: LONG_LOCKS });
+  await waitForState(run, 'completed');
+  expect(await outcomeOf(run)).toBe('saved');
+  expect(other.probed).toEqual([runId(run)]);
+  expect(server.paths).toHaveLength(1);
+  expect(await rows()).toMatchObject([run]);
+  expect(await rows()).toHaveLength(1);
+  // A re-check that isn't due yet keeps its time.
+  expect(await stateOf(later)).toBe('delayed');
+  const recheck = await queue.getJob(runId(later));
+  expect(recheck!.data.scheduledAt).toBe(later.scheduledAt.getTime());
+  expect(recheck!.timestamp + recheck!.delay).toBeGreaterThanOrEqual(
+    later.scheduledAt.getTime(),
+  );
+});
+
+test('a second worker that is already waiting gets the job without delay', async () => {
+  const run = await addMonitor();
+  await addJobs(queue, [run]);
+  const stopping = startWorker({
+    changes: { probe: never },
+    times: LONG_LOCKS,
+  });
+  await vi.waitFor(() => expect(stopping.probed).toHaveLength(1));
+  await waitForWaiting(1);
+  let startedAt = 0;
+  const other = startWorker({
+    changes: {
+      probe: (input) => {
+        startedAt = performance.now();
+        return localProbe(input);
+      },
+    },
+    times: LONG_LOCKS,
+  });
+  await waitForWaiting(2);
+  // Its wait stays open in Redis during the give-back. It has waited longer
+  // than the other worker, so Redis gives the marker to this one.
+  const backend = backendOf(stopping);
+  const disconnect = backend.disconnectBlocking.bind(backend);
+  backend.disconnectBlocking = async (wait) => {
+    await waitForWaiting(1);
+    await disconnect(wait);
+  };
+  let givenBackAt = 0;
+  const { bullWorker } = stopping;
+  bullWorker.on('closing', () => {
+    givenBackAt = performance.now() + 100; // graceMs
+  });
+
+  await stopping.stop();
+  await waitForState(run, 'completed');
+
+  expect(stopping.log.info).toHaveBeenCalledWith(
+    expect.stringContaining('1 given_back, 0 failed'),
+  );
+  // Without a new marker it would sleep for up to 5 s.
+  expect(startedAt - givenBackAt).toBeLessThan(1000);
+  expect(other.probed).toEqual([runId(run)]);
+  expect(server.paths).toHaveLength(1);
+  expect(await rows()).toHaveLength(1);
+}, 15_000);
+
+test('a check that ends after stop() does not fetch the next job', async () => {
+  const [run, next] = [await addMonitor(), await addMonitor()];
+  await addJobs(queue, [run]);
+  const finish = Promise.withResolvers<void>();
+  const stopping = startWorker({
+    changes: {
+      probe: async (input) => {
+        await finish.promise;
+        return localProbe(input);
+      },
+    },
+    times: { ...LONG_LOCKS, graceMs: 5000 },
+  });
+  await vi.waitFor(() => expect(stopping.probed).toHaveLength(1));
+
+  const stopped = stopping.stop();
+  await addJobs(queue, [next]);
+  finish.resolve();
+  await stopped;
+
+  expect(await stateOf(run)).toBe('completed');
+  expect(await stateOf(next)).toBe('waiting');
+  expect(stopping.probed).toEqual([runId(run)]);
+});
+
+test('during a stop it asks Redis for no job and writes one marker', async () => {
+  const run = await addMonitor();
+  await addJobs(queue, [run]);
+  const connection = redis.duplicate({ maxRetriesPerRequest: null });
+  const stopping = startWorker({
+    connection,
+    changes: { probe: never },
+    times: { ...LONG_LOCKS, graceMs: 1000 },
+  });
+  await vi.waitFor(() => expect(stopping.probed).toHaveLength(1));
+  await waitForWaiting(1);
+  const asks = vi.spyOn(backendOf(stopping), 'moveToActive');
+  const writes = vi.spyOn(connection, 'zadd');
+
+  const stoppedAt = performance.now();
+  const stopped = stopping.stop();
+  // A new job ends its wait, if that is still open.
+  await addJobs(queue, [await addMonitor()]);
+  await stopped;
+  connection.disconnect();
+
+  // The check ran for the whole grace time, so a loop had time to show.
+  expect(performance.now() - stoppedAt).toBeGreaterThanOrEqual(990);
+  expect(asks).not.toHaveBeenCalled();
+  expect(writes.mock.calls).toEqual([['bull:checks:marker', 0, '0']]);
+});
+
+test('a re-check is done on time if a stopping worker took its marker', async () => {
+  const stopping = startWorker({ times: LONG_LOCKS });
+  await waitForWaiting(1);
+  let startedAt = 0;
+  const other = startWorker({
+    changes: {
+      read: () => {
+        startedAt = Date.now();
+        return Promise.resolve({ state: 'state_changed' });
+      },
+    },
+    times: LONG_LOCKS,
+  });
+  await waitForWaiting(2);
+  const { monitorId } = await addMonitor();
+  const recheck = {
+    monitorId,
+    scheduledAt: new Date(Date.now() + 1000),
+    recheck: { status: 'suspect' as const, since: new Date() },
+  };
+  await addRecheck(queue, recheck);
+  // The first worker has waited longer, so it takes the marker.
+  await vi.waitFor(async () =>
+    expect(await redis.exists('bull:checks:marker')).toBe(0),
+  );
+
+  await stopping.stop();
+  await waitForState(recheck, 'completed');
+
+  const lateMs = startedAt - recheck.scheduledAt.getTime();
+  expect(lateMs).toBeGreaterThanOrEqual(-1);
+  // Without a new marker, the other worker would sleep for up to 5 s.
+  expect(lateMs).toBeLessThan(1000);
+  expect(other.log.error).not.toHaveBeenCalled();
+}, 15_000);
+
+test.each(['is cut off', 'never answers'])(
+  'a stop ends in time if Redis %s when another worker should be woken',
+  async (problem) => {
+    const proxy = await createProxy(
+      new URL(checkTestRedisUrl(process.env.TEST_REDIS_URL)),
+    );
+    await proxy.up();
+    const connection = redis.duplicate({
+      port: Number(new URL(proxy.url).port),
+      host: '127.0.0.1',
+      maxRetriesPerRequest: null,
+    });
+    connection.on('error', () => {});
+    const stopping = startWorker({ connection, times: LONG_LOCKS });
+    await waitForWaiting(1);
+    const zadd = connection.zadd.bind(connection) as () => Promise<never>;
+    const write = vi.spyOn(connection, 'zadd').mockImplementation(async () => {
+      if (problem === 'never answers') return await never();
+      await proxy.down();
+      return await zadd();
+    });
+
+    const stoppedAt = performance.now();
+    await stopping.stop();
+    const ms = performance.now() - stoppedAt;
+    // Ends a write that is still held back. Vitest fails if nobody handles it.
+    connection.disconnect();
+    await proxy.down();
+    await sleep(50);
+
+    expect(write).toHaveBeenCalledTimes(1);
+    expect(ms).toBeLessThan(2000);
+    expect(stopping.log.error).not.toHaveBeenCalled();
+  },
+);
 
 test('stopping while Redis is down still saves a check that ends in time', async () => {
   site.ms = 500;
