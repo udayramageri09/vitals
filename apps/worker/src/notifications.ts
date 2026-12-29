@@ -35,13 +35,17 @@ export async function saveUp(
   const down = await tx.notification.findUnique({
     where: { incidentId_kind: { incidentId: incident.id, kind: 'down' } },
   });
-  if (!down || down.lastError === CANCELLED) return;
+  if (!down || isCancelled(down.lastError)) return;
   const { chatId, site } = await readReceiver(tx, monitorId);
   if (chatId === null) return;
   const text = upMessage(site, incident);
   await tx.notification.create({
     data: { incidentId: incident.id, kind: 'up', chatId, text },
   });
+}
+
+function isCancelled(lastError: string | null): boolean {
+  return Object.values(CANCELLED).some((text) => text === lastError);
 }
 
 async function readReceiver(

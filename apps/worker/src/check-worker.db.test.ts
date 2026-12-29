@@ -12,6 +12,7 @@ import {
 import { resetDatabase } from '../../../packages/db/test/reset.ts';
 import { testTarget } from '../../../packages/db/test/test-url.ts';
 import { startHttpServer } from '../../../packages/probe/test/http-server.ts';
+import { editTarget } from '../test/edit-target.ts';
 import { localProbe } from '../test/local-probe.ts';
 import { checkTestRedisUrl } from '../test/redis-url.ts';
 import { createProxy } from '../test/proxy.ts';
@@ -1027,3 +1028,107 @@ test.each(['paused', 'deleted'])(
     }
   },
 );
+
+/** Another address of the same server, so that it counts as another site. */
+const otherSite = () => `http://127.0.0.2:${server.port}/`;
+
+/** Holds up one part of the check until open() is called. */
+function gate() {
+  const reached = Promise.withResolvers<void>();
+  const opened = Promise.withResolvers<void>();
+  return {
+    reached: reached.promise,
+    open: () => opened.resolve(),
+    async wait() {
+      reached.resolve();
+      await opened.promise;
+    },
+  };
+}
+
+test.each([
+  'between reading the target and the probe',
+  'during the probe',
+  'between the probe and saving',
+  'between saving and updating the state',
+])(
+  'a target that is edited %s: the old result does not count',
+  async (when) => {
+    site.status = 500;
+    const run = await addMonitor();
+    const { monitorId } = run;
+    await addJobs(queue, [run]);
+    const held = gate();
+    const real = createCheckParts({
+      db,
+      redis,
+      queue,
+      probe: localProbe,
+      isOnline: () => Promise.resolve(true),
+      alertsOn: false,
+      log: console,
+    });
+    const changes: Partial<CheckParts> = {
+      'between reading the target and the probe': {
+        read: async (r: Run) => {
+          const state = await real.read(r);
+          await held.wait();
+          return state;
+        },
+      },
+      'during the probe': {
+        probe: async (input: Parameters<CheckParts['probe']>[0]) => {
+          const result = await real.probe(input);
+          await held.wait();
+          return result;
+        },
+      },
+      'between the probe and saving': {
+        save: async (...args: Parameters<CheckParts['save']>) => {
+          await held.wait();
+          return real.save(...args);
+        },
+      },
+      'between saving and updating the state': {
+        apply: async (r: Run) => {
+          await held.wait();
+          return real.apply(r);
+        },
+      },
+    }[when]!;
+    const worker = startWorker({ changes });
+    await held.reached;
+
+    await editTarget(db, monitorId, otherSite());
+    held.open();
+    await waitForState(run, 'completed');
+
+    expect(await outcomeOf(run)).toBe('saved');
+    expect(await rows()).toMatchObject([{ ok: false, targetVersion: 1 }]);
+    expect(await db.monitorState.count()).toBe(0);
+    expect(await rechecks()).toEqual([]);
+
+    // The next check is of the new target, and starts from nothing.
+    await checkLater(run, 1);
+    expect(await db.checkResult.count({ where: { targetVersion: 2 } })).toBe(1);
+    expect(await theState()).toMatchObject({ status: 'suspect' });
+    expect(await db.incident.count()).toBe(0);
+    expect(worker.log.error).not.toHaveBeenCalled();
+  },
+);
+
+test('a re-check queued before an edit is not done', async () => {
+  site.status = 500;
+  const run = await addMonitor();
+  await addJobs(queue, [run]);
+  const worker = startWorker();
+  await waitForState(run, 'completed');
+  const [job] = await rechecks();
+
+  await editTarget(db, run.monitorId, otherSite());
+  await job!.promote();
+
+  await vi.waitFor(async () => expect(await job!.getState()).toBe('completed'));
+  expect((await queue.getJob(job!.id!))?.returnvalue).toBe('state_changed');
+  expect(worker.probed).toHaveLength(1);
+});

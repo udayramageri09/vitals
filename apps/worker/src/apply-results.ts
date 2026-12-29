@@ -29,7 +29,8 @@ export interface ApplyOptions {
  * Updates a monitor's state from every saved result that is newer than the last
  * one applied, opens or closes its incident, and stores the message about it. All
  * of it is saved, or nothing.
- * Safe to repeat: a result that was applied before changes nothing.
+ * Safe to repeat: a result that was applied before changes nothing. Results of an
+ * earlier target are kept, but never applied.
  *
  * Returns the state it is in now, or null if the monitor is paused or deleted.
  * Then nothing has changed.
@@ -52,6 +53,8 @@ export function applyResults(
       const results = await tx.checkResult.findMany({
         where: {
           monitorId,
+          // The target may have changed while a worker checked the old one.
+          targetVersion: monitor.targetVersion,
           // Without a state, start here: old history must not cause alerts.
           scheduledAt: saved
             ? { gt: saved.lastScheduledAt }

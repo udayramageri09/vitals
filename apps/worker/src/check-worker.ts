@@ -99,7 +99,8 @@ export function createCheckParts({
     read: (run) => readCheck(db, run),
     probe,
     isOnline,
-    save: (run, result) => saveResult(db, run, result),
+    save: (run, result, targetVersion) =>
+      saveResult(db, run, result, targetVersion),
     publish: (row) => publishResult(redis, row),
     apply: (run) => applyResults(db, run, { alertsOn }),
     queueRecheck: (run) => addRecheck(queue, run),

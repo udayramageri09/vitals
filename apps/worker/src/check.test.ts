@@ -25,7 +25,12 @@ const down: ProbeResult = {
   statusCode: null,
   certExpiresAt: null,
 };
-const row: CheckResult = { ...run, ...down, isRecheck: false };
+const row: CheckResult = {
+  ...run,
+  ...down,
+  isRecheck: false,
+  targetVersion: 3,
+};
 
 const ready = (intervalSeconds = 60): CheckState => ({
   state: 'ready',
@@ -34,6 +39,7 @@ const ready = (intervalSeconds = 60): CheckState => ({
     target: 'http://Example.com/',
     timeoutMs: 10_000,
     intervalSeconds,
+    targetVersion: 3,
   },
 });
 // As the driver reports it when Postgres stops replying.
@@ -137,9 +143,9 @@ test('if saving fails twice, the same result is saved without a new probe', asyn
   expect(await outcome).toBe('saved');
   expect(p.probe).toHaveBeenCalledTimes(1);
   expect(save.mock.calls).toEqual([
-    [run, down],
-    [run, down],
-    [run, down],
+    [run, down, 3],
+    [run, down, 3],
+    [run, down, 3],
   ]);
   expect(p.publish).toHaveBeenCalledTimes(1);
 });
@@ -264,7 +270,7 @@ test.each([
 
     expect(await check(p)).toBe(outcome);
     expect(p.isOnline).toHaveBeenCalledTimes(1);
-    expect(p.save.mock.calls).toEqual(online ? [[run, blocked]] : []);
+    expect(p.save.mock.calls).toEqual(online ? [[run, blocked, 3]] : []);
   },
 );
 
@@ -406,6 +412,7 @@ test('an invalid target needs no slot and is still checked', async () => {
           target: 'nonsense',
           timeoutMs: 1000,
           intervalSeconds: 60,
+          targetVersion: 3,
         },
       }),
   });

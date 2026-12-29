@@ -65,7 +65,7 @@ function forget(db: Db, monitorId: number, waitMs: number): Promise<void> {
       const monitor = await lockMonitor(tx, monitorId);
       // Deleted or resumed since the query. A resumed one keeps its incident.
       if (!monitor || monitor.isActive) return;
-      await resetMonitor(tx, monitorId);
+      await resetMonitor(tx, monitorId, 'paused');
     },
     { maxWait: waitMs, timeout: waitMs },
   );

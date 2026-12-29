@@ -55,6 +55,8 @@ enum CloseReason {
   recovered
   // The monitor was paused, so nobody knows if the site came back.
   paused
+  // The target was changed, so the outage was of another site.
+  edited
 
   @@map("close_reason")
 }
@@ -94,6 +96,9 @@ model Monitor {
   timeoutMs       Int         @default(10000) @map("timeout_ms")
   // False means paused: no checks run, but the history is kept.
   isActive        Boolean     @default(true) @map("is_active")
+  // Goes up by one each time the target is changed. Only results of the current
+  // version may change the monitor's state.
+  targetVersion   Int         @default(1) @map("target_version")
   createdAt       DateTime    @default(now()) @map("created_at") @db.Timestamptz(3)
 
   user      User          @relation(fields: [userId], references: [id], onDelete: Cascade)
@@ -196,6 +201,8 @@ model CheckResult {
   // An extra check after a change. Uptime must not count it, or outages would
   // weigh too much.
   isRecheck     Boolean   @default(false) @map("is_recheck")
+  // The version of the target that was checked. The default is for older workers.
+  targetVersion Int       @default(1) @map("target_version")
 
   monitor Monitor @relation(fields: [monitorId], references: [id], onDelete: Cascade)
 

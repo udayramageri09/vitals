@@ -58,7 +58,11 @@ export interface CheckParts {
   probe: (input: ProbeInput) => Promise<ProbeResult>;
   /** Can this machine reach the internet? Asked only after a failure. */
   isOnline: () => Promise<boolean>;
-  save: (run: CheckRun, result: ProbeResult) => Promise<CheckResult | null>;
+  save: (
+    run: CheckRun,
+    result: ProbeResult,
+    targetVersion: number,
+  ) => Promise<CheckResult | null>;
   publish: (row: CheckResult) => Promise<void>;
   /** Updates the monitor's state and incident. Null if it is paused. */
   apply: (run: CheckRun) => Promise<AlertState | null>;
@@ -100,11 +104,14 @@ export async function runCheck(
   const gotAnswer = result.ok || result.statusCode !== null;
   if (!gotAnswer && !(await parts.isOnline())) return 'vitals_offline';
 
-  const row = await retryFor(() => parts.save(run, result), {
-    forMs: SAVE_MS,
-    retryIf: isConnectionError,
-    signal,
-  });
+  const row = await retryFor(
+    () => parts.save(run, result, target.targetVersion),
+    {
+      forMs: SAVE_MS,
+      retryIf: isConnectionError,
+      signal,
+    },
+  );
   if (!row) return 'deleted';
   return await finish(row, 'saved');
 

@@ -13,6 +13,6 @@ export {
   type PartitionJobOptions,
   type PartitionJobResult,
 } from './partitions.ts';
-export { CANCELLED, resetMonitor } from './reset-monitor.ts';
+export { CANCELLED, resetMonitor, type ResetReason } from './reset-monitor.ts';
 
 export const packageName: string = '@vitals/db';

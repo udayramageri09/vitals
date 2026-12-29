@@ -4,6 +4,7 @@ import { afterAll, beforeAll, beforeEach, expect, test } from 'vitest';
 import { resetDatabase } from '../../../packages/db/test/reset.ts';
 import { testTarget } from '../../../packages/db/test/test-url.ts';
 import { startDropReplyProxy } from '../test/drop-reply-proxy.ts';
+import { editTarget } from '../test/edit-target.ts';
 import type { Run } from './due-set.ts';
 import { readCheck, saveResult } from './results.ts';
 
@@ -75,6 +76,7 @@ test('an active monitor is ready to check', async () => {
       target: 'http://127.0.0.1:1/',
       timeoutMs: 5000,
       intervalSeconds: 60,
+      targetVersion: 1,
     },
   });
 });
@@ -86,7 +88,7 @@ test('a paused monitor is not checked', async () => {
 });
 
 test('a saved run is found, but not for another time', async () => {
-  const row = await saveResult(db, run, down);
+  const row = await saveResult(db, run, down, 1);
 
   expect(await readCheck(db, run)).toEqual({ state: 'saved', row });
   const next = { ...run, scheduledAt: new Date('2026-01-01T10:01:00Z') };
@@ -94,37 +96,56 @@ test('a saved run is found, but not for another time', async () => {
 });
 
 test('a monitor paused after its result was saved still returns it', async () => {
-  const row = await saveResult(db, run, down);
+  const row = await saveResult(db, run, down, 1);
   await pause();
 
   expect(await readCheck(db, run)).toEqual({ state: 'saved', row });
 });
 
 test('a deleted monitor has nothing to check or publish', async () => {
-  await saveResult(db, run, down);
+  await saveResult(db, run, down, 1);
   await remove();
 
   expect(await readCheck(db, run)).toEqual({ state: 'deleted' });
 });
 
 test('a down site is saved as a row, and that row is returned', async () => {
-  const saved = await saveResult(db, run, down);
+  const saved = await saveResult(db, run, down, 1);
 
-  expect(saved).toEqual({ ...run, ...down, isRecheck: false });
+  expect(saved).toEqual({
+    ...run,
+    ...down,
+    isRecheck: false,
+    targetVersion: 1,
+  });
   expect(await db.checkResult.findMany()).toEqual([saved]);
 });
 
 test('a repeat gets the first row back and does not change it', async () => {
-  const first = await saveResult(db, run, down);
+  const first = await saveResult(db, run, down, 1);
 
-  expect(await saveResult(db, run, upLater)).toEqual(first);
+  expect(await saveResult(db, run, upLater, 1)).toEqual(first);
   expect(await db.checkResult.findMany()).toEqual([first]);
+});
+
+test('a result keeps the version of the target that was read', async () => {
+  const before = await readCheck(db, run);
+  if (before.state !== 'ready') throw new Error(before.state);
+  await editTarget(db, run.monitorId, 'http://127.0.0.1:2/');
+
+  await saveResult(db, run, down, before.target.targetVersion);
+
+  expect(await db.checkResult.findMany()).toMatchObject([{ targetVersion: 1 }]);
+  const next = { ...run, scheduledAt: new Date('2026-01-01T10:01:00Z') };
+  expect(await readCheck(db, next)).toMatchObject({
+    target: { target: 'http://127.0.0.1:2/', targetVersion: 2 },
+  });
 });
 
 test('two jobs saving the same run at once agree on one row', async () => {
   const saved = await Promise.all([
-    saveResult(db, run, down),
-    saveResult(db, run, upLater),
+    saveResult(db, run, down, 1),
+    saveResult(db, run, upLater, 1),
   ]);
 
   const rows = await db.checkResult.findMany();
@@ -135,7 +156,7 @@ test('two jobs saving the same run at once agree on one row', async () => {
 test('a result is discarded if its monitor was deleted meanwhile', async () => {
   await remove();
 
-  expect(await saveResult(db, run, down)).toBeNull();
+  expect(await saveResult(db, run, down, 1)).toBeNull();
   expect(await db.checkResult.count()).toBe(0);
 });
 
@@ -146,16 +167,21 @@ test('a retry returns the row whose insert only seemed to fail', async () => {
     queryTimeoutMs: 500,
   });
   try {
-    await expect(saveResult(client, run, down)).rejects.toThrow(
+    await expect(saveResult(client, run, down, 1)).rejects.toThrow(
       'Query read timeout',
     );
     await proxy.dropped;
     // Postgres did save it, although the client was told nothing.
     expect(await db.checkResult.count()).toBe(1);
 
-    const saved = await saveResult(client, run, down);
+    const saved = await saveResult(client, run, down, 1);
 
-    expect(saved).toEqual({ ...run, ...down, isRecheck: false });
+    expect(saved).toEqual({
+      ...run,
+      ...down,
+      isRecheck: false,
+      targetVersion: 1,
+    });
     expect(await db.checkResult.findMany()).toEqual([saved]);
   } finally {
     await client.$disconnect();

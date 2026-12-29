@@ -306,7 +306,11 @@ test('pausing cancels the unsent messages of that monitor only', async () => {
   expect(
     await db.notification.findMany({ orderBy: { id: 'asc' } }),
   ).toMatchObject([
-    { sentAt: null, failedAt: expect.any(Date) as Date, lastError: CANCELLED },
+    {
+      sentAt: null,
+      failedAt: expect.any(Date) as Date,
+      lastError: CANCELLED.paused,
+    },
     { sentAt: null, failedAt: null, lastError: null },
   ]);
   expect(await states()).toMatchObject([{ monitorId: active }]);

@@ -16,6 +16,7 @@ const prismaDir = fileURLToPath(new URL('../prisma', import.meta.url));
 const ALERT_TABLES = '_add_alert_tables';
 const WAS_UP = '_add_was_up';
 const MONITOR_LIMIT = '_limit_monitors_per_user';
+const EDITED = '_add_edited_close_reason';
 
 /** Applies only the migrations that came before the one with this name. */
 async function migrateUntil(name: string, target: TestTarget): Promise<void> {
@@ -186,3 +187,127 @@ test('a user who already has more than 20 monitors keeps them', async () => {
     await dropDatabase(target);
   }
 }, 60_000);
+
+/** A database as the live one is before target_version, with one monitor. */
+async function beforeTargetVersion() {
+  const url = new URL(testTarget().url);
+  url.pathname = '/vitals_upgrade_test';
+  const target = checkTestUrl(url.href);
+  await recreateDatabase(target);
+  const db = createDb(target.url);
+  const log = { info: vi.fn(), error: vi.fn() };
+  const runJob = (now: string) =>
+    maintainPartitions(target.url, { now: new Date(now), log });
+  await migrateUntil(EDITED, target);
+  await runJob('2026-03-15T10:00:00Z'); // 15 to 22 March
+  await db.$executeRaw`INSERT INTO users (github_id, login) VALUES (1, 'uday')`;
+  await db.$executeRaw`
+    INSERT INTO monitors (user_id, name, type, target)
+    VALUES (1, 'Example', 'http', 'https://example.com')`;
+  return {
+    db,
+    log,
+    runJob,
+    target,
+    drop: async () => {
+      await db.$disconnect();
+      await dropDatabase(target);
+    },
+  };
+}
+
+/** Plain SQL, as an older worker saves a result: without the new column. */
+const oldInsert = (time: string) => `
+  INSERT INTO check_results
+    (monitor_id, scheduled_at, started_at, ok, total_ms, is_recheck)
+  VALUES (1, '${time}', '${time}', true, 120, false)`;
+
+test('results get version 1, in old partitions, new ones and from an older worker', async () => {
+  const { db, log, runJob, target, drop } = await beforeTargetVersion();
+  try {
+    await db.$executeRawUnsafe(oldInsert('2026-03-15 10:00+00'));
+
+    await runPrisma(['migrate', 'deploy'], target);
+    expect(await runJob('2026-03-16T10:00:00Z')).toMatchObject({
+      created: ['check_results_20260323'],
+      ok: true,
+    });
+    await db.$executeRawUnsafe(oldInsert('2026-03-16 10:00+00'));
+    await db.$executeRawUnsafe(oldInsert('2026-03-23 10:00+00'));
+
+    expect(await db.monitor.findMany()).toMatchObject([{ targetVersion: 1 }]);
+    expect(
+      await db.$queryRaw`
+        SELECT target_version, tableoid::regclass::text AS partition
+        FROM check_results ORDER BY scheduled_at`,
+    ).toEqual([
+      { target_version: 1, partition: 'check_results_20260315' },
+      { target_version: 1, partition: 'check_results_20260316' },
+      { target_version: 1, partition: 'check_results_20260323' },
+    ]);
+    // Every partition has the same columns, whenever it was made.
+    expect(
+      await db.$queryRaw`
+        SELECT count(*)::int AS partitions FROM pg_inherits i
+        JOIN pg_attribute a ON a.attrelid = i.inhrelid
+        WHERE i.inhparent = 'check_results'::regclass
+          AND a.attname = 'target_version' AND a.attnotnull AND a.atthasdef`,
+    ).toEqual([{ partitions: 9 }]);
+    expect(await schemaDiff(target)).toContain('This is an empty migration');
+    expect(log.error).not.toHaveBeenCalled();
+  } finally {
+    await drop();
+  }
+}, 60_000);
+
+// The two orders in which a worker locks the tables. A migration that held both
+// tables at once would deadlock with one of them.
+test.each([
+  [
+    'saves a result',
+    'LOCK TABLE check_results IN ROW EXCLUSIVE MODE',
+    oldInsert('2026-03-15 11:00+00'),
+  ],
+  [
+    'applies a result',
+    'SELECT id FROM monitors WHERE id = 1 FOR NO KEY UPDATE',
+    'SELECT count(*) FROM check_results',
+  ],
+])(
+  'the migration waits for a worker that %s',
+  async (_what, first, then) => {
+    const { db, target, drop } = await beforeTargetVersion();
+    try {
+      const locked = Promise.withResolvers<void>();
+      const gate = Promise.withResolvers<void>();
+      const worker = db.$transaction(
+        async (tx) => {
+          await tx.$executeRawUnsafe(first);
+          locked.resolve();
+          await gate.promise;
+          await tx.$executeRawUnsafe(then);
+        },
+        { timeout: 20_000 },
+      );
+      await locked.promise;
+      const migrating = runPrisma(['migrate', 'deploy'], target);
+      await vi.waitFor(
+        async () =>
+          expect(
+            await db.$queryRaw`
+            SELECT count(*)::int AS blocked FROM pg_stat_activity
+            WHERE datname = current_database()
+              AND cardinality(pg_blocking_pids(pid)) > 0`,
+          ).toEqual([{ blocked: 1 }]),
+        { timeout: 15_000, interval: 20 },
+      );
+      gate.resolve();
+
+      await expect(Promise.all([worker, migrating])).resolves.toBeDefined();
+      expect(await schemaDiff(target)).toContain('This is an empty migration');
+    } finally {
+      await drop();
+    }
+  },
+  60_000,
+);

@@ -301,7 +301,7 @@ test('paused while Telegram is down: the old message never arrives', async () =>
   expect(received().map(({ text }) => text)).toEqual(['later']);
   expect((await messages())[0]).toMatchObject({
     sentAt: null,
-    lastError: CANCELLED,
+    lastError: CANCELLED.paused,
   });
   expect(await db.incident.findFirst()).toMatchObject({
     closeReason: 'paused',
