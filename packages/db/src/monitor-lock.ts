@@ -1,4 +1,4 @@
-import type { Db } from '@vitals/db';
+import type { Db } from './client.ts';
 
 export type Transaction = Parameters<Parameters<Db['$transaction']>[0]>[0];
 

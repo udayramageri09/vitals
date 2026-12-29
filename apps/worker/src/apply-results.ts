@@ -4,13 +4,13 @@ import {
   type AlertEvent,
   type AlertState,
 } from '@vitals/alerts';
-import type { Db } from '@vitals/db';
-import type { Run } from './due-set.ts';
 import {
   lockMonitor,
   TRANSACTION_WAIT_MS,
+  type Db,
   type Transaction,
-} from './monitor-lock.ts';
+} from '@vitals/db';
+import type { Run } from './due-set.ts';
 import { saveDown, saveUp } from './notifications.ts';
 
 /**

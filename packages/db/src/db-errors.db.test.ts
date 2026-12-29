@@ -1,9 +1,9 @@
 import { once } from 'node:events';
 import { createServer, type AddressInfo } from 'node:net';
-import { createDb, type Db } from '@vitals/db';
+import { createDb, type Db } from './client.ts';
 import { afterAll, beforeAll, expect, test } from 'vitest';
-import { startHangingProxy } from '../../../packages/db/test/hanging-proxy.ts';
-import { testTarget } from '../../../packages/db/test/test-url.ts';
+import { startHangingProxy } from '../test/hanging-proxy.ts';
+import { testTarget } from '../test/test-url.ts';
 import { isConnectionError } from './db-errors.ts';
 
 // Real errors, because their shape depends on Prisma and the driver.

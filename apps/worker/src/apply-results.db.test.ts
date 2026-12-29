@@ -1,10 +1,8 @@
-import { createDb } from '@vitals/db';
+import { CANCELLED, createDb, isConnectionError } from '@vitals/db';
 import { afterAll, beforeAll, beforeEach, expect, test } from 'vitest';
 import { resetDatabase } from '../../../packages/db/test/reset.ts';
 import { testTarget } from '../../../packages/db/test/test-url.ts';
 import { applyResults } from './apply-results.ts';
-import { isConnectionError } from './db-errors.ts';
-import { CANCELLED } from './notifications.ts';
 
 const url = testTarget().url;
 const db = createDb(url);

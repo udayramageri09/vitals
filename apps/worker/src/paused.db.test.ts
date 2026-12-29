@@ -1,9 +1,8 @@
-import { createDb } from '@vitals/db';
+import { CANCELLED, createDb } from '@vitals/db';
 import { afterAll, beforeAll, beforeEach, expect, test } from 'vitest';
 import { resetDatabase } from '../../../packages/db/test/reset.ts';
 import { testTarget } from '../../../packages/db/test/test-url.ts';
 import { applyResults } from './apply-results.ts';
-import { CANCELLED } from './notifications.ts';
 import { forgetPaused } from './paused.ts';
 
 const url = testTarget().url;

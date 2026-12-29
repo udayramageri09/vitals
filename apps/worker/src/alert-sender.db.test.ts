@@ -1,4 +1,4 @@
-import { createDb, type Db } from '@vitals/db';
+import { CANCELLED, createDb, type Db } from '@vitals/db';
 import {
   afterAll,
   afterEach,
@@ -18,7 +18,6 @@ import {
 } from '../test/fake-telegram.ts';
 import { startAlertSender, type AlertSender } from './alert-sender.ts';
 import { applyResults } from './apply-results.ts';
-import { CANCELLED } from './notifications.ts';
 import { forgetPaused } from './paused.ts';
 import { createTelegram } from './telegram.ts';
 

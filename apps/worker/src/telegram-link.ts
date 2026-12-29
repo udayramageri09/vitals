@@ -1,6 +1,5 @@
 import { randomBytes } from 'node:crypto';
-import type { Db } from '@vitals/db';
-import { databaseProblem } from './db-errors.ts';
+import { databaseProblem, type Db } from '@vitals/db';
 import { TelegramError, type Telegram } from './telegram.ts';
 import { TimeLimitError, withTimeout } from './time-limit.ts';
 

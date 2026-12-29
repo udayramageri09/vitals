@@ -1,7 +1,6 @@
 import { recheckAt, type AlertState } from '@vitals/alerts';
-import type { CheckResult } from '@vitals/db';
+import { isConnectionError, type CheckResult } from '@vitals/db';
 import { targetHost, type ProbeInput, type ProbeResult } from '@vitals/probe';
-import { isConnectionError } from './db-errors.ts';
 import type { HostLimit } from './host-limit.ts';
 import { describeError, type Log } from './loop.ts';
 import { ONLINE_MS } from './online.ts';
