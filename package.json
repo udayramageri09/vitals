@@ -36,6 +36,7 @@
     "format": "prettier --write .",
     "typecheck": "tsc && npm run typecheck --workspaces",
     "test": "vitest run",
-    "test:unit": "vitest run --project unit"
+    "test:unit": "vitest run --project unit",
+    "api": "npm run start --workspace @vitals/api"
   }
 }
