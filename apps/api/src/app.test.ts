@@ -3,7 +3,12 @@ import { text } from 'node:stream/consumers';
 import { gzipSync } from 'node:zlib';
 import { createDb, type Db } from '@vitals/db';
 import { afterEach, expect, test, vi } from 'vitest';
-import { startApp, type ErrorBody, type TestApp } from '../test/start-app.ts';
+import {
+  ORIGIN,
+  startApp,
+  type ErrorBody,
+  type TestApp,
+} from '../test/start-app.ts';
 
 const SECRET = 'hunter2-secret';
 /** Nothing listens there, and it is only asked by /health. */
@@ -130,6 +135,7 @@ test('a body without a type is not accepted, also if it is sent in chunks', asyn
   const socket = connect(Number(port), '127.0.0.1');
   socket.end(
     'POST /nothing HTTP/1.1\r\nHost: x\r\nConnection: close\r\n' +
+      `Origin: ${ORIGIN}\r\n` +
       'Transfer-Encoding: chunked\r\n\r\n2\r\n{}\r\n0\r\n\r\n',
   );
 

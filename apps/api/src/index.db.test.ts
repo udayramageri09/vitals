@@ -50,7 +50,7 @@ async function sendHalf(port: number) {
   await once(socket, 'connect');
   socket.write(
     'POST /nothing HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\n' +
-      'Content-Length: 2\r\n\r\n{',
+      'Origin: http://localhost:3001\r\nContent-Length: 2\r\n\r\n{',
   );
   return socket;
 }

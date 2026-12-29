@@ -33,7 +33,7 @@ const db = createDb(config.databaseUrl, {
 });
 const server = createServer(
   { requestTimeout: REQUEST_MS, headersTimeout: REQUEST_MS },
-  createApp({ db, log: console }),
+  createApp({ db, log: console, publicOrigin: config.publicOrigin }),
 );
 server.on('error', (error) => {
   console.error(`The API can't start: ${errorType(error)}`);
