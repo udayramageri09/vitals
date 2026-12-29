@@ -1,9 +1,6 @@
 import { downMessage, upMessage, type Site } from '@vitals/alerts';
+import { CANCELLED, type Transaction } from '@vitals/db';
 import { targetHost } from '@vitals/probe';
-import type { Transaction } from './monitor-lock.ts';
-
-/** In last_error, for a message that must not be sent any more. */
-export const CANCELLED = 'cancelled: the monitor was paused';
 
 export interface OpenedIncident {
   id: number;
@@ -38,7 +35,7 @@ export async function saveUp(
   const down = await tx.notification.findUnique({
     where: { incidentId_kind: { incidentId: incident.id, kind: 'down' } },
   });
-  if (!down || down.lastError === CANCELLED) return;
+  if (!down || isCancelled(down.lastError)) return;
   const { chatId, site } = await readReceiver(tx, monitorId);
   if (chatId === null) return;
   const text = upMessage(site, incident);
@@ -47,15 +44,8 @@ export async function saveUp(
   });
 }
 
-/** Cancels every message of a monitor that is not sent and not given up. */
-export async function cancelMessages(
-  tx: Transaction,
-  monitorId: number,
-): Promise<void> {
-  await tx.notification.updateMany({
-    where: { incident: { monitorId }, sentAt: null, failedAt: null },
-    data: { failedAt: new Date(), lastError: CANCELLED },
-  });
+function isCancelled(lastError: string | null): boolean {
+  return Object.values(CANCELLED).some((text) => text === lastError);
 }
 
 async function readReceiver(

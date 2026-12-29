@@ -1,7 +1,6 @@
 import { reasonText } from '@vitals/alerts';
-import { isMonitorLimitError, type Db } from '@vitals/db';
+import { databaseProblem, isMonitorLimitError, type Db } from '@vitals/db';
 import { targetHost, type ProbeInput, type ProbeResult } from '@vitals/probe';
-import { databaseProblem } from './db-errors.ts';
 
 const INTERVAL_SECONDS = 30;
 /** For the first check here, and for every later one. */

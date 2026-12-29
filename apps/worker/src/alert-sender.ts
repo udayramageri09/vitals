@@ -1,5 +1,4 @@
-import type { Db } from '@vitals/db';
-import { isConnectionError } from './db-errors.ts';
+import { isConnectionError, type Db } from '@vitals/db';
 import { startLoop, type Log } from './loop.ts';
 import { TelegramError, type Telegram } from './telegram.ts';
 import { retryFor, withTimeout } from './time-limit.ts';

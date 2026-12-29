@@ -1,9 +1,8 @@
-import { createDb } from '@vitals/db';
+import { CANCELLED, createDb } from '@vitals/db';
 import { afterAll, beforeAll, beforeEach, expect, test } from 'vitest';
 import { resetDatabase } from '../../../packages/db/test/reset.ts';
 import { testTarget } from '../../../packages/db/test/test-url.ts';
 import { applyResults } from './apply-results.ts';
-import { CANCELLED } from './notifications.ts';
 import { forgetPaused } from './paused.ts';
 
 const url = testTarget().url;
@@ -307,7 +306,11 @@ test('pausing cancels the unsent messages of that monitor only', async () => {
   expect(
     await db.notification.findMany({ orderBy: { id: 'asc' } }),
   ).toMatchObject([
-    { sentAt: null, failedAt: expect.any(Date) as Date, lastError: CANCELLED },
+    {
+      sentAt: null,
+      failedAt: expect.any(Date) as Date,
+      lastError: CANCELLED.paused,
+    },
     { sentAt: null, failedAt: null, lastError: null },
   ]);
   expect(await states()).toMatchObject([{ monitorId: active }]);

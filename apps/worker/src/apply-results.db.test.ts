@@ -1,10 +1,9 @@
-import { createDb } from '@vitals/db';
+import { CANCELLED, createDb, isConnectionError } from '@vitals/db';
 import { afterAll, beforeAll, beforeEach, expect, test } from 'vitest';
 import { resetDatabase } from '../../../packages/db/test/reset.ts';
 import { testTarget } from '../../../packages/db/test/test-url.ts';
+import { editTarget } from '../test/edit-target.ts';
 import { applyResults } from './apply-results.ts';
-import { isConnectionError } from './db-errors.ts';
-import { CANCELLED } from './notifications.ts';
 
 const url = testTarget().url;
 const db = createDb(url);
@@ -43,7 +42,11 @@ afterAll(async () => {
 });
 
 /** Saves a result without applying it. Without a reason, the site is up. */
-async function save(seconds: number, failureReason: string | null = null) {
+async function save(
+  seconds: number,
+  failureReason: string | null = null,
+  targetVersion = 1,
+) {
   const run = { monitorId, scheduledAt: at(seconds) };
   await db.checkResult.create({
     data: {
@@ -52,6 +55,7 @@ async function save(seconds: number, failureReason: string | null = null) {
       totalMs: 100,
       ok: failureReason === null,
       failureReason,
+      targetVersion,
     },
   });
   return run;
@@ -372,7 +376,8 @@ test('no "back up" if there was no "down" message', async () => {
 });
 
 test.each([
-  ['was cancelled', CANCELLED, 1],
+  ['was cancelled by a pause', CANCELLED.paused, 1],
+  ['was cancelled by an edit', CANCELLED.edited, 1],
   ['was given up', 'not sent within 24 hours', 2],
 ])('if the "down" message %s', async (_name, lastError, count) => {
   for (const seconds of [0, 5]) await check(seconds, 'tcp_timeout');
@@ -458,4 +463,139 @@ test('blocked checks do not close the incident of a site that never worked', asy
   expect(await incidents()).toEqual(before);
   expect(await states()).toMatchObject([{ status: 'down', wasUp: false }]);
   expect(await db.notification.count()).toBe(1);
+});
+
+const edit = (target = 'http://127.0.0.1:2/') =>
+  editTarget(db, monitorId, target);
+const FAIL = 'tcp_timeout';
+
+test('an edit during an outage ends the incident and cancels its message', async () => {
+  await check(0);
+  await check(30, FAIL);
+  await check(35, FAIL);
+
+  await edit();
+
+  expect(await incidents()).toMatchObject([
+    { openedAt: at(30), closeReason: 'edited' },
+  ]);
+  expect(await db.notification.findMany()).toMatchObject([
+    { kind: 'down', sentAt: null, lastError: CANCELLED.edited },
+  ]);
+  expect(await states()).toEqual([]);
+});
+
+test('a result of the old target changes nothing after an edit', async () => {
+  await edit();
+
+  const run = await save(0, FAIL, 1);
+  const state = await applyResults(db, run, { alertsOn });
+  expect(state).toMatchObject({ status: 'up', since: null });
+  expect(await states()).toEqual([]);
+
+  // So the first failure of the new target is only the first.
+  const next = await save(30, FAIL, 2);
+  await applyResults(db, next, { alertsOn });
+  expect(await states()).toMatchObject([{ status: 'suspect', since: at(30) }]);
+  expect(await incidents()).toEqual([]);
+});
+
+test('a late result of the old target does not end an outage of the new one', async () => {
+  await edit();
+  for (const seconds of [0, 5]) {
+    const run = await save(seconds, FAIL, 2);
+    await applyResults(db, run, { alertsOn });
+  }
+  const before = [await states(), await incidents()];
+
+  for (const seconds of [6, 7]) {
+    const run = await save(seconds, null, 1);
+    await applyResults(db, run, { alertsOn });
+  }
+
+  expect([await states(), await incidents()]).toEqual(before);
+  expect(before[1]).toMatchObject([{ openedAt: at(0), closedAt: null }]);
+});
+
+test('after a change and back, results from before still do not count', async () => {
+  const { target } = await db.monitor.findFirstOrThrow();
+  await edit();
+  await edit(target);
+
+  const run = await save(0, FAIL, 1);
+  await applyResults(db, run, { alertsOn });
+
+  expect(await db.monitor.findFirst()).toMatchObject({
+    target,
+    targetVersion: 3,
+  });
+  expect(await states()).toEqual([]);
+});
+
+test('a site that worked before the edit does not make the new one count as working', async () => {
+  await check(0);
+  await edit();
+
+  for (const seconds of [30, 35]) {
+    const run = await save(seconds, 'blocked_address', 2);
+    await applyResults(db, run, { alertsOn });
+  }
+
+  expect(await incidents()).toEqual([]);
+  expect(await states()).toMatchObject([{ wasUp: false }]);
+});
+
+/** Resolves once a session waits for a lock that another one holds. */
+const waitForBlocked = () =>
+  expect
+    .poll(
+      () => db.$queryRaw`
+        SELECT count(*)::int AS blocked FROM pg_stat_activity
+        WHERE datname = current_database()
+          AND cardinality(pg_blocking_pids(pid)) > 0`,
+      { timeout: 3000 },
+    )
+    .toEqual([{ blocked: 1 }]);
+
+test('a result that waits for the lock during an edit is not applied', async () => {
+  await check(0);
+  const run = await save(30, FAIL);
+  const locked = Promise.withResolvers<void>();
+  const gate = Promise.withResolvers<void>();
+  const editing = db.$transaction(async (tx) => {
+    await tx.monitor.update({
+      where: { id: monitorId },
+      data: { target: 'http://127.0.0.1:2/', targetVersion: 2 },
+    });
+    await tx.monitorState.deleteMany();
+    locked.resolve();
+    await gate.promise;
+  });
+  await locked.promise;
+
+  const applying = applyResults(otherDb, run, { alertsOn });
+  await waitForBlocked();
+  gate.resolve();
+  await editing;
+  await applying;
+
+  expect(await states()).toEqual([]);
+});
+
+test('an edit that waits for a worker also ends what that worker opened', async () => {
+  await check(0, FAIL);
+  await save(5, FAIL);
+  const release = await lockMonitor();
+  const applying = applyResults(
+    otherDb,
+    { monitorId, scheduledAt: at(5) },
+    { alertsOn },
+  );
+  await waitForBlocked();
+  const editing = edit();
+  await release();
+  await Promise.all([applying, editing]);
+
+  expect(await states()).toEqual([]);
+  expect(await db.incident.count({ where: { closedAt: null } })).toBe(0);
 });

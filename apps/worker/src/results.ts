@@ -4,6 +4,8 @@ import type { CheckRun } from './queue.ts';
 
 export interface CheckTarget extends ProbeInput {
   intervalSeconds: number;
+  /** Read together with the target, and saved with its result. */
+  targetVersion: number;
 }
 
 /** What to do with a run, by what Postgres holds now. */
@@ -31,6 +33,7 @@ export async function readCheck(
       target: true,
       timeoutMs: true,
       intervalSeconds: true,
+      targetVersion: true,
       isActive: true,
       results: { where: { scheduledAt } },
     },
@@ -63,10 +66,11 @@ export async function saveResult(
   db: Db,
   run: CheckRun,
   result: ProbeResult,
+  targetVersion: number,
 ): Promise<CheckResult | null> {
   const { monitorId, scheduledAt } = run;
   const isRecheck = run.recheck !== undefined;
-  const row = { monitorId, scheduledAt, isRecheck, ...result };
+  const row = { monitorId, scheduledAt, isRecheck, targetVersion, ...result };
   try {
     const { count } = await db.checkResult.createMany({
       data: row,
