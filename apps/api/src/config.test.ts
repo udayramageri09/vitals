@@ -14,6 +14,7 @@ test('only the two database URLs are required, and only this machine can connect
     publicOrigin: 'http://localhost:3001',
     trustedProxy: null,
     github: null,
+    missingGitHub: ['GITHUB_CLIENT_ID', 'GITHUB_CLIENT_SECRET'],
     signUps: 'closed',
   });
 });
@@ -76,8 +77,15 @@ test('the GitHub values are used only together', () => {
     github: { clientId: 'an-id', clientSecret: 'hunter2' },
     signUps: 'open',
   });
-  expect(read(id)).toThrow('GITHUB_CLIENT_SECRET is not set');
-  expect(read(secret)).toThrow('GITHUB_CLIENT_ID is not set');
+  // One alone only turns sign-in off.
+  expect(read(id)()).toMatchObject({
+    github: null,
+    missingGitHub: ['GITHUB_CLIENT_SECRET'],
+  });
+  expect(read({ ...secret, GITHUB_CLIENT_ID: '' })()).toMatchObject({
+    github: null,
+    missingGitHub: ['GITHUB_CLIENT_ID'],
+  });
   const broken = read({ ...id, GITHUB_CLIENT_SECRET: 'hunter2 \n' });
   expect(broken).toThrow('GITHUB_CLIENT_SECRET must not');
   expect(broken).not.toThrow('hunter2');

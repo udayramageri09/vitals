@@ -41,7 +41,10 @@ const redis = connectRedis(config.redisUrl);
 const github =
   config.github &&
   createGitHub(config.github, config.publicOrigin + CALLBACK_PATH);
-if (!github) console.log('GITHUB_CLIENT_ID is not set, so sign-in is off.');
+if (!github) {
+  const names = config.missingGitHub.join(' and ');
+  console.log(`Sign-in is off, because of missing values: ${names}.`);
+}
 const server = createServer(
   { requestTimeout: REQUEST_MS, headersTimeout: REQUEST_MS },
   createApp({

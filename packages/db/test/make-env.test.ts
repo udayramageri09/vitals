@@ -1,7 +1,5 @@
 import { spawnSync } from 'node:child_process';
 import {
-  chmodSync,
-  mkdirSync,
   mkdtempSync,
   readdirSync,
   readFileSync,
@@ -14,6 +12,7 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseEnv } from 'node:util';
 import { afterEach, beforeEach, expect, test } from 'vitest';
+import { spyOnCommands } from './spy-on-commands.ts';
 
 const script = fileURLToPath(
   new URL('../../../deploy/make-env.sh', import.meta.url),
@@ -76,22 +75,11 @@ test.each([
 });
 
 test('gives no secret to a command as an argument', () => {
-  // Stand-ins that write down their arguments, then run the real command.
-  const bin = join(folder, 'bin');
-  const log = join(folder, 'arguments');
-  mkdirSync(bin);
-  const names = ['/usr/bin', '/bin'].flatMap((dir) => readdirSync(dir));
-  for (const name of new Set(names)) {
-    if (name === 'bash' || name === 'sh' || name === '[') continue;
-    const real = `PATH=\${PATH#*:} exec ${name} "$@"`;
-    const code = `#!/bin/sh\necho "${name} $*" >>'${log}'\n${real}\n`;
-    writeFileSync(join(bin, name), code);
-    chmodSync(join(bin, name), 0o755);
-  }
+  const { path, readUsed } = spyOnCommands(folder);
 
-  expect(makeEnv(answers, { path: `${bin}:` }).status).toBe(0);
+  expect(makeEnv(answers, { path }).status).toBe(0);
 
-  const used = readFileSync(log, 'utf8');
+  const used = readUsed();
   expect(used).toContain('od -An'); // The stand-ins really ran.
   const password = read('.env').POSTGRES_PASSWORD!;
   for (const secret of [token, heartbeat, backup, password]) {

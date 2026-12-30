@@ -253,7 +253,7 @@ test('without GitHub values sign-in is off, and with them it leads to GitHub', a
   expect(await (await ask(off)).json()).toMatchObject({
     error: { code: 'sign_in_off' },
   });
-  expect(off.output()).toContain('sign-in is off');
+  expect(off.output()).toContain('Sign-in is off');
   const response = await ask(on);
   const url = new URL(response.headers.get('location')!);
   expect(url.origin + url.pathname).toBe(
@@ -263,5 +263,5 @@ test('without GitHub values sign-in is off, and with them it leads to GitHub', a
     'https://vitals.example/auth/github/callback',
   );
   expect(response.headers.get('location')).not.toContain('hunter2');
-  expect(on.output()).not.toMatch(/hunter2|sign-in is off/);
+  expect(on.output()).not.toMatch(/hunter2|Sign-in is off/);
 });

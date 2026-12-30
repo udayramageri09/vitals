@@ -25,7 +25,10 @@ need_space "$backups" 1024
 partial=$backups/.partial-$$
 trap 'rm -f "$partial"' EXIT
 
-compose exec -T postgres pg_dump -U vitals -d vitals -Fc </dev/null >"$partial" ||
+# Without the rows of sessions: a backup is copied to other computers, and nobody
+# needs an old session. The empty table is in it, so a restore works.
+compose exec -T postgres pg_dump -U vitals -d vitals -Fc \
+  --exclude-table-data=public.sessions </dev/null >"$partial" ||
   stop 'pg_dump failed. No backup was made, and the old ones are kept.'
 
 # Reads and unpacks all of it, because the list of contents is at the start and
@@ -39,6 +42,9 @@ for table in users monitors incidents notifications check_results; do
     stop "The new backup has no table $table. It was deleted, and the old ones are kept."
   fi
 done
+if grep -q 'TABLE DATA public sessions ' <<<"$contents"; then
+  stop 'The new backup has sessions in it. It was deleted, and the old ones are kept.'
+fi
 
 file=$backups/vitals-$(date -u +%Y-%m-%dT%H-%M-%SZ)-$kind.dump
 sync "$partial"

@@ -22,6 +22,17 @@ sql() {
     psql -U vitals -d vitals -XqAt -v ON_ERROR_STOP=1 -c "$1" </dev/null
 }
 
+# api_address: the private address of the running API. No port is published, but
+# the server itself can reach its own containers.
+api_address() {
+  local container address
+  container=$(compose ps --quiet api) && [ -n "$container" ] || return 1
+  address=$(docker inspect --format \
+    '{{(index .NetworkSettings.Networks "vitals-prod_data").IPAddress}}' \
+    "$container") && [ -n "$address" ] || return 1
+  echo "$address:3001"
+}
+
 # need_space <folder> <MB>: a full disk would also stop Postgres.
 need_space() {
   local free
