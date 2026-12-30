@@ -1,4 +1,4 @@
-import { expect, test } from 'vitest';
+import { expect, test, vi } from 'vitest';
 import { hostFor, replyFor, startFakeTarget } from './fake-target.ts';
 import {
   countByMonitor,
@@ -86,14 +86,18 @@ test('monitors that run in the same second have different hosts', () => {
 test('the fake target answers by monitor and counts its requests', async () => {
   const target = await startFakeTarget();
   try {
-    const statuses = await Promise.all(
-      [2, 2, 19].map(async (id) => (await fetch(target.targetFor(id))).status),
-    );
+    const get = async (id: number) =>
+      (await fetch(target.targetFor(id))).status;
+    // Monitor 1 answers after 3 s. So both of its requests are still open during
+    // the short one, also on a busy computer.
+    const slow = [get(1), get(1)];
+    await vi.waitFor(() => expect(target.requests.get(1)).toBe(2));
+    const error = await get(19);
 
-    expect(statuses).toEqual([200, 200, 500]);
+    expect([...(await Promise.all(slow)), error]).toEqual([200, 200, 500]);
     expect(target.requests).toEqual(
       new Map([
-        [2, 2],
+        [1, 2],
         [19, 1],
       ]),
     );
@@ -101,7 +105,7 @@ test('the fake target answers by monitor and counts its requests', async () => {
   } finally {
     target.close();
   }
-});
+}, 15_000);
 
 test('normal probes and re-checks are told apart by the log', () => {
   expect(parseStart('Probe 7-60000')).toEqual({
