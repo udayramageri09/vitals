@@ -4,9 +4,18 @@
   "private": true,
   "type": "module",
   "dependencies": {
-    "@vitals/db": "*"
+    "@vitals/db": "*",
+    "@vitals/probe": "*",
+    "express": "5.3.0",
+    "ioredis": "6.2.0",
+    "zod": "4.6.7"
   },
   "scripts": {
-    "typecheck": "tsc"
+    "typecheck": "tsc",
+    "start": "node --env-file=../../.env src/index.ts",
+    "invite": "node --env-file=../../.env scripts/invite.ts"
+  },
+  "devDependencies": {
+    "@types/express": "5.0.6"
   }
 }

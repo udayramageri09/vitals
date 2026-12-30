@@ -10,6 +10,8 @@
 source "$(dirname "$(realpath "$0")")/common.sh"
 
 step='the checks before the update'
+# The apps with an image of our own that keep running.
+apps=(worker api)
 
 main() {
   need_root
@@ -41,8 +43,10 @@ next() {
 }
 
 before_pull() {
-  OLD_IMAGE=$(worker_image)
-  export OLD_IMAGE
+  # The version of this file from before the API knows only OLD_IMAGE.
+  OLD_IMAGE=$(running_image worker)
+  OLD_API_IMAGE=$(running_image api)
+  export OLD_IMAGE OLD_API_IMAGE
   if [ "$(git branch --show-current)" != main ]; then stop 'This is not the branch main.'; fi
   if [ -n "$(git status --porcelain)" ]; then
     git status --short
@@ -63,21 +67,25 @@ before_pull() {
 }
 
 after_pull() {
-  local works
+  local app works
   next 'build'
   # An image without a name is deleted when the build takes its name away, so
   # the last version that worked has its own name, "works".
-  if [ -n "$OLD_IMAGE" ] && [ -z "$(image_id vitals-worker:works)" ]; then
-    docker tag "$OLD_IMAGE" vitals-worker:works
-  fi
+  for app in "${apps[@]}"; do
+    if [ -n "$(old_image "$app")" ] && [ -z "$(image_id "vitals-$app:works")" ]; then
+      docker tag "$(old_image "$app")" "vitals-$app:works"
+    fi
+  done
   compose --profile migrate build --quiet
   # "previous" is the version to go back to. It stays the same if this build
   # changed nothing, or if you went back to it and it runs now.
-  works=$(image_id vitals-worker:works)
-  if [ -n "$works" ] && [ "$works" != "$(image_id vitals-worker:latest)" ] &&
-    [ "$OLD_IMAGE" != "$(image_id vitals-worker:previous)" ]; then
-    docker tag vitals-worker:works vitals-worker:previous
-  fi
+  for app in "${apps[@]}"; do
+    works=$(image_id "vitals-$app:works")
+    if [ -n "$works" ] && [ "$works" != "$(image_id "vitals-$app:latest")" ] &&
+      [ "$(old_image "$app")" != "$(image_id "vitals-$app:previous")" ]; then
+      docker tag "vitals-$app:works" "vitals-$app:previous"
+    fi
+  done
 
   next 'migrate'
   compose run --rm migrate </dev/null
@@ -94,9 +102,13 @@ after_pull() {
   next 'start'
   compose up --detach --no-build --wait --quiet-pull 2>&1 |
     { grep -v ' Waiting\| Healthy' || true; }
-  if [ "$(worker_image)" != "$(image_id vitals-worker:latest)" ]; then
-    stop 'The new worker was not started.'
-  fi
+  for app in "${apps[@]}"; do
+    if [ "$(running_image "$app")" != "$(image_id "vitals-$app:latest")" ]; then
+      stop "The new $app was not started."
+    fi
+  done
+  # The API is healthy by now, or the start would have failed.
+  docker tag vitals-api:latest vitals-api:works
   # Only if it was installed before. Changes made there by hand are lost.
   if [ -e /etc/cron.d/vitals ] && ! cmp -s "$deploy/vitals-cron" /etc/cron.d/vitals; then
     install -m 644 "$deploy/vitals-cron" /etc/cron.d/vitals
@@ -146,38 +158,32 @@ image_id() { docker image inspect --format '{{.Id}}' "$1" 2>/dev/null || true; }
 
 restarts() { docker inspect --format '{{.RestartCount}}' "$(compose ps --all --quiet worker)"; }
 
-# The image of the worker's container, or nothing if there is none.
-worker_image() {
+# old_image <app>: what ran before the update, or nothing.
+old_image() {
+  case $1 in
+    worker) echo "${OLD_IMAGE:-}" ;;
+    api) echo "${OLD_API_IMAGE:-}" ;;
+  esac
+}
+
+# running_image <app>: the image of its container, or nothing if there is none.
+running_image() {
   local container
-  container=$(compose ps --all --quiet worker)
+  container=$(compose ps --all --quiet "$1")
   if [ -n "$container" ]; then docker inspect --format '{{.Image}}' "$container"; fi
 }
 
 # Runs at the end, and says what is running if something failed.
 report() {
-  local status=$? container state=none restarts=0
+  local status=$? app
   if [ "$status" = 0 ]; then return; fi
   set +e
   {
     echo
     echo "STOPPED at: $step"
-    container=$(compose ps --all --quiet worker)
-    if [ -n "$container" ]; then
-      read -r state restarts < <(docker inspect \
-        --format '{{.State.Status}} {{.RestartCount}}' "$container")
-    fi
     echo "Running now: $(compose ps --services --status running | paste -sd ' ')"
-    if [ "$state" != running ]; then
-      echo "The worker is NOT working (state: $state, restarts: $restarts)."
-    elif [ "$restarts" != 0 ]; then
-      echo "The worker is running, but it has crashed $restarts times."
-    elif [ "$(worker_image)" = "${OLD_IMAGE:-}" ]; then
-      echo 'The worker is still the old version, and it is running.'
-    else
-      echo 'The worker is the new version, and it is running.'
-    fi
-    echo 'Its log: sudo docker compose -f deploy/compose.yml logs --tail 50 worker'
-    if [ -n "$container" ] && [ "$(worker_image)" != "${OLD_IMAGE:-}" ]; then how_to_go_back; fi
+    for app in "${apps[@]}"; do describe "$app"; done
+    how_to_go_back
     if [ "$step" = migrate ]; then
       echo 'A migration that failed can be half done. Undo that half by hand first. Then'
       echo 'run this, with the name from the error above, or Prisma refuses all later ones:'
@@ -188,15 +194,53 @@ report() {
   exit "$status"
 }
 
+# describe <app>: whether it works, and which version it is.
+describe() {
+  local container state health restarts
+  container=$(compose ps --all --quiet "$1")
+  if [ -z "$container" ]; then
+    echo "The $1 is NOT there."
+    return
+  fi
+  read -r state restarts health < <(docker inspect --format \
+    '{{.State.Status}} {{.RestartCount}} {{if .State.Health}}{{.State.Health.Status}}{{end}}' \
+    "$container")
+  if [ "$state" != running ] || [ "$health" = unhealthy ]; then
+    echo "The $1 is NOT working (state: $state${health:+, $health}, restarts: $restarts)."
+  elif [ "$restarts" != 0 ]; then
+    echo "The $1 is running, but it has crashed $restarts times."
+  elif [ "$(running_image "$1")" = "$(old_image "$1")" ]; then
+    echo "The $1 is still the old version, and it is running."
+  else
+    echo "The $1 is the new version, and it is running."
+  fi
+  echo "  Its log: sudo docker compose -f deploy/compose.yml logs --tail 50 $1"
+}
+
+# Only for the apps that this update changed.
 how_to_go_back() {
-  local previous
-  previous=$(image_id vitals-worker:previous)
-  if [ -z "$previous" ] || [ "$previous" = "$(worker_image)" ]; then return; fi
+  local app running previous new='' back=()
+  for app in "${apps[@]}"; do
+    running=$(running_image "$app")
+    previous=$(image_id "vitals-$app:previous")
+    if [ -z "$running" ] || [ "$running" = "$(old_image "$app")" ]; then continue; fi
+    if [ -z "$previous" ]; then
+      new+=" $app"
+    elif [ "$previous" != "$running" ]; then
+      back+=("$app")
+    fi
+  done
+  if [ ${#back[@]} = 0 ]; then return; fi
+  echo 'To go back to the version before:'
+  for app in "${back[@]}"; do
+    echo "  sudo docker tag vitals-$app:previous vitals-$app:latest"
+  done
+  echo "  sudo docker compose -f deploy/compose.yml up -d --no-build --no-deps ${back[*]}"
+  if [ -n "$new" ]; then
+    echo "There is no version before this one of:$new. So that stays as it is."
+  fi
   cat <<'TEXT'
-To go back to the version before:
-  sudo docker tag vitals-worker:previous vitals-worker:latest
-  sudo docker compose -f deploy/compose.yml up -d --no-build worker
-Migrations are not undone. The old worker can live with them if they only add
+Migrations are not undone. The old version can live with them if they only add
 things. The backup from before the update is in /var/backups/vitals.
 TEXT
 }

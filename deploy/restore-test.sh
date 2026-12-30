@@ -75,6 +75,13 @@ check 'every migration is finished' \
   "SELECT count(*) > 0 AND bool_and(finished_at IS NOT NULL OR rolled_back_at IS NOT NULL)
    FROM _prisma_migrations"
 
+# The new server needs the table, but not who was signed in.
+if [ "$(query "SELECT count(*) FROM _prisma_migrations WHERE migration_name LIKE '%_add_sessions'")" = 0 ]; then
+  echo 'skip  sessions: the backup is from before that table'
+else
+  check 'the table sessions is there and empty' 'SELECT count(*) = 0 FROM sessions'
+fi
+
 add_user="INSERT INTO users (github_id, login) VALUES (-1, 'restore-test');"
 add_monitors="INSERT INTO monitors (user_id, name, type, target)
   SELECT u.id, 'x', 'http', 'https://example.com' FROM users u,"

@@ -1,6 +1,8 @@
-# Two images: "migrate" applies the migrations and ends, "worker" keeps running.
+# Three images: "migrate" applies the migrations and ends. "worker" and "api"
+# keep running, and each has only the packages that it needs.
 #   docker build --target migrate -t vitals-migrate .
 #   docker build --target worker -t vitals-worker .
+#   docker build --target api -t vitals-api .
 # .dockerignore decides which files can be copied at all.
 
 # The same version as .nvmrc.
@@ -35,10 +37,10 @@ CMD ["/app/node_modules/.bin/prisma", "migrate", "deploy"]
 FROM base AS worker
 ENV NODE_ENV=production
 # The lockfile marks the Prisma CLI as both dev and optional, so npm leaves it
-# out only with both flags. No package that the worker uses needs its install
-# script.
+# out only with both flags. No package that the worker or the API uses needs its
+# install script.
 RUN --mount=type=cache,target=/root/.npm \
-  npm ci --omit=dev --omit=optional --ignore-scripts
+  npm ci --workspace @vitals/worker --omit=dev --omit=optional --ignore-scripts
 COPY packages/alerts/src packages/alerts/src
 COPY packages/probe/src packages/probe/src
 COPY packages/db/src packages/db/src
@@ -48,3 +50,16 @@ COPY apps/worker/src apps/worker/src
 # The files belong to root, so the worker can't change its own code.
 USER node
 CMD ["node", "apps/worker/src/index.ts"]
+
+
+FROM base AS api
+ENV NODE_ENV=production
+RUN --mount=type=cache,target=/root/.npm \
+  npm ci --workspace @vitals/api --omit=dev --omit=optional --ignore-scripts
+COPY packages/probe/src packages/probe/src
+COPY packages/db/src packages/db/src
+COPY --from=migrate /app/packages/db/src/generated packages/db/src/generated
+COPY apps/api/scripts apps/api/scripts
+COPY apps/api/src apps/api/src
+USER node
+CMD ["node", "apps/api/src/index.ts"]

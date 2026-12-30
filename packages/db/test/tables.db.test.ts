@@ -47,7 +47,7 @@ test('the rules that Prisma cannot express are in the database', async () => {
     WHERE contype = 'c' AND conrelid IN (
       'users'::regclass, 'monitors'::regclass, 'monitor_states'::regclass,
       'incidents'::regclass, 'notifications'::regclass,
-      'check_results'::regclass)
+      'check_results'::regclass, 'sessions'::regclass)
     ORDER BY 1`;
   const partialIndexes = await db.$queryRaw`
     SELECT indexrelid::regclass::text AS name, indisunique AS "isUnique"
@@ -64,6 +64,7 @@ test('the rules that Prisma cannot express are in the database', async () => {
     { name: 'monitors_interval_check' },
     { name: 'monitors_timeout_check' },
     { name: 'notifications_one_end_check' },
+    { name: 'sessions_token_hash_check' },
     { name: 'users_monitor_limit_check' },
     { name: 'users_telegram_chat_id_check' },
   ]);

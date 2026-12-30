@@ -42,6 +42,15 @@ test('Postgres not running: try again', async () => {
   expect(isConnectionError(await insertError(client))).toBe(true);
 });
 
+test('Postgres not running, for a raw query: try again', async () => {
+  const client = createDb('postgresql://user:password@127.0.0.1:1/nothing');
+  const error: unknown = await client.$executeRaw`SELECT 1`.catch(
+    (e: unknown) => e,
+  );
+  expect(error).toMatchObject({ code: 'P2010' });
+  expect(isConnectionError(error)).toBe(true);
+});
+
 test('no reply in time: try again', async () => {
   const proxy = await startHangingProxy(url, 'INSERT INTO', true);
   const client = createDb(proxy.url, { queryTimeoutMs: 200 });
@@ -155,6 +164,14 @@ test.each([
   ['a missing monitor', row],
 ])('%s: do not try again', async (_case, data) => {
   expect(isConnectionError(await insertError(db, data))).toBe(false);
+});
+
+test('a raw query that Postgres refuses: do not try again', async () => {
+  const error: unknown = await db.$queryRaw`SELECT 1 / 0`.catch(
+    (e: unknown) => e,
+  );
+  expect(error).toMatchObject({ code: 'P2010' });
+  expect(isConnectionError(error)).toBe(false);
 });
 
 test('an unknown error: do not try again', () => {

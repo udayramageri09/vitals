@@ -3,8 +3,9 @@
 Real-time, latency-aware uptime monitoring with public status pages.
 
 **Status: early development.** Vitals checks sites on a schedule, saves the
-results and sends a Telegram message when a site goes down or comes back. There
-is no API or dashboard yet, so users and sites are added with a script.
+results and sends a Telegram message when a site goes down or comes back. Users
+sign in with GitHub and manage their sites through an API. There is no dashboard
+or public status page yet.
 
 ## What you need
 
@@ -26,8 +27,9 @@ npm run db:migrate           # creates the tables and the first partitions
 
 If you cloned the repo earlier, run `npm ci` again and copy any new lines
 from `.env.example` into your `.env`. The tests need `TEST_DATABASE_URL` and
-`TEST_REDIS_URL`, and the worker needs `REDIS_URL`. For alerts, see
-[Set up Telegram](#set-up-telegram).
+`TEST_REDIS_URL`, and the worker and the API need `REDIS_URL`. For alerts, see
+[Set up Telegram](#set-up-telegram). For sign-in, see
+[Set up sign-in](#set-up-sign-in).
 
 Postgres is on port **5434** instead of the usual 5432, so it doesn't
 clash with a Postgres already installed on your machine. Redis is on its
@@ -355,6 +357,79 @@ nothing about how fast alerts arrive. Conditions: the same laptop and local fake
 sites as before, Intel Core Ultra 5 125H, 7.5 GB of memory for WSL2, Node 26.15.1,
 Redis 8.12.2 in Docker, plugged in, with Docker and VS Code running.
 
+## API
+
+```bash
+npm run api  # http://localhost:3001; stop it with Ctrl+C
+```
+
+The API reads and changes the monitors of the signed-in user. It needs Postgres
+and Redis, but not the worker.
+
+### Set up sign-in
+
+1. Create a [GitHub App](https://github.com/settings/apps/new). It needs no
+   permissions and no webhook. Its callback URL is
+   `http://localhost:3001/auth/github/callback`.
+2. Put its client ID and a new client secret in `.env`, then restart the API.
+3. While sign-ups are closed, only people who were added before can sign in. Add
+   someone by their GitHub login. The command looks it up and asks you to confirm:
+
+   ```bash
+   npm run invite -- your-login
+   ```
+
+4. Open `http://localhost:3001/auth/github` in a browser.
+
+| Setting                | Default                 | Meaning                                                 |
+| ---------------------- | ----------------------- | ------------------------------------------------------- |
+| `GITHUB_CLIENT_ID`     | none                    | Sign-in is off without both; everything else works      |
+| `GITHUB_CLIENT_SECRET` | none                    | Keep it secret                                          |
+| `PUBLIC_URL`           | `http://localhost:3001` | Where users open Vitals. Must be HTTPS except localhost |
+| `SIGN_UPS`             | `closed`                | `open` lets anyone with a GitHub account in             |
+| `API_HOST`, `API_PORT` | `127.0.0.1`, `3001`     | Where the API listens                                   |
+| `TRUSTED_PROXY`        | none                    | The IP or range of a proxy in front of the API          |
+
+Vitals doesn't store the GitHub token. A session lasts 14 days, and the database
+has only a hash of its token.
+
+### Routes
+
+| Route                                            | What it does                                        |
+| ------------------------------------------------ | --------------------------------------------------- |
+| `GET /health`                                    | Answers 200 if Postgres works. Needs no sign-in     |
+| `GET /auth/github`                               | Starts the sign-in                                  |
+| `POST /auth/sign-out`                            | Ends the session                                    |
+| `GET /api/me`                                    | The signed-in user                                  |
+| `GET /api/monitors`, `POST /api/monitors`        | Lists the monitors with their status, or adds one   |
+| `GET`, `PATCH`, `DELETE /api/monitors/:id`       | Reads, changes or deletes one                       |
+| `GET /api/monitors/:id/results`                  | The last 24 hours, or `from` and `to`, up to 31 days |
+| `GET /api/monitors/:id/incidents`                | The last 30 days, or `from` and `to`, up to 366 days |
+
+- **To add a monitor,** send `name`, `type` and `target` as JSON. `intervalSeconds`
+  (30 to 86400) and `timeoutMs` (5000 to 30000) are optional.
+- **To pause one,** send `{"isActive": false}` with `PATCH`.
+- **A new target is a new site.** Its incident ends, and older results are hidden. The
+  type can't be changed.
+- **Lists have pages.** A page has 100 rows, or `limit`, up to 1000. For the next one,
+  send the same `from` and `to` again, with `nextCursor` as `cursor`.
+- **Changes need the header `Origin`** with the value of `PUBLIC_URL`. Browsers send it
+  themselves.
+- **Every error has the same format:** `{"error": {"code", "message", "requestId"}}`.
+  For wrong input it also has `fields`.
+- **Someone else's monitor is a 404,** the same as one that doesn't exist.
+
+Limits for each minute: 300 requests from one IP, 20 for signing in, 120 for one user,
+and 30 changes for one user. While Redis is down there are no limits.
+
+### Known limits
+
+- **Private IPs and `localhost` are refused, but names aren't looked up.** A name that
+  leads to a private address can be added. The worker then blocks each check.
+- **There is no route to link a Telegram chat** yet. Use
+  [the script](#set-up-telegram).
+- **There are no live updates** yet.
+
 ## Probe
 
 `probe()` in [`packages/probe`](packages/probe) checks a target once and
@@ -444,9 +519,9 @@ they are below it.
 
 ## Deploy
 
-This runs the worker, Postgres and Redis on one server with a fresh **Ubuntu
-24.04**, 2 CPUs and 4 GB of memory. There is no API or website yet, so no port
-needs to be open except SSH. Run everything as a user with `sudo`.
+This runs the worker, the API, Postgres and Redis on one server with a fresh
+**Ubuntu 24.04**, 2 CPUs and 4 GB of memory. The API can't be reached from outside
+yet, so no port needs to be open except SSH. Run everything as a user with `sudo`.
 
 You need a Telegram bot for production, separate from your own one for
 development, and two checks at [Healthchecks.io](https://healthchecks.io): a
@@ -494,7 +569,7 @@ later commands in `/opt/vitals` too.
 ### 3. Load the firewall and build
 
 The firewall must be loaded before the worker starts for the first time. It keeps
-the worker away from private addresses and from the server itself.
+the worker and the API away from private addresses and from the server itself.
 
 ```bash
 sudo deploy/install-firewall.sh
@@ -516,6 +591,7 @@ sudo install -m 644 deploy/vitals-cron /etc/cron.d/vitals
 ```
 
 The cron jobs are the heartbeat, every minute, and the backup, every night. The
+heartbeat stops if checks aren't saved, alerts are stuck or the API doesn't answer. The
 first ping comes after the first check of a site. To see their problems, run
 `sudo journalctl -t vitals-heartbeat -t vitals-backup`.
 
@@ -532,7 +608,38 @@ sudo docker compose -f deploy/compose.yml exec worker node apps/worker/scripts/l
 The second command prints a link. Whoever opens it and presses Start gets the
 alerts of that user. It works once, for 5 minutes.
 
-### 7. Make a backup and test it
+### 7. Turn on sign-in
+
+This is optional. Without it, everything else works. Use a GitHub App of its own for
+the server, with the callback URL from [Set up sign-in](#set-up-sign-in).
+
+```bash
+sudo deploy/set-github.sh
+```
+
+It asks for the client ID and the client secret, and doesn't show what you paste. It
+refuses values of the wrong length, also if you swap the two. Then it restarts only the
+API. The user from step 6 can already sign in. To add another one:
+
+```bash
+sudo docker compose -f deploy/compose.yml exec api node apps/api/scripts/invite.ts other-login
+```
+
+Until there is a public address, you can reach the API only through SSH. First ask the
+server for its private address:
+
+```bash
+sudo docker inspect --format '{{(index .NetworkSettings.Networks "vitals-prod_data").IPAddress}}' vitals-prod-api-1
+```
+
+Then run this on your laptop with that address, and open
+`http://localhost:3001/auth/github`:
+
+```bash
+ssh -N -L 3001:172.18.0.5:3001 vitals
+```
+
+### 8. Make a backup and test it
 
 ```bash
 sudo deploy/backup.sh
@@ -542,6 +649,8 @@ sudo deploy/restore-test.sh
 Backups are in `/var/backups/vitals`. The newest 7 daily ones are kept. The test
 restores the newest one into a throwaway database without a network.
 
+Backups have no sessions in them, so after a restore everyone signs in again.
+
 ### Update
 
 ```bash
@@ -550,11 +659,12 @@ sudo deploy/update.sh
 ```
 
 It makes a backup, pulls `main`, builds, applies new migrations, starts the new
-version and waits until it has saved a check. It stops at the first problem and
+version and waits until the API answers and the worker has saved a check. It stops at
+the first problem and
 says what is still running and how to go back. It doesn't undo migrations. Use
 only this for updates.
 
-If you stop the worker yourself, it stays stopped after a reboot. Start it again
+If you stop the worker or the API yourself, it stays stopped after a reboot. Start it again
 with `sudo docker compose -f deploy/compose.yml up -d`.
 
 ### Copy a backup to your laptop
@@ -572,12 +682,13 @@ The file has the users' chat IDs and sites in it. Keep it outside the repo.
 ### Move to a new server
 
 1. If the old server still works, stop its cron jobs and its worker, so that
-   nothing is checked or sent twice. Then make a last backup:
+   nothing is checked or sent twice. Stop its API too, so that no change is lost. Then
+   make a last backup:
 
    ```bash
    cd /opt/vitals
    sudo rm /etc/cron.d/vitals
-   sudo docker compose -f deploy/compose.yml stop worker
+   sudo docker compose -f deploy/compose.yml stop worker api
    sudo deploy/backup.sh
    ```
 
@@ -602,7 +713,7 @@ The file has the users' chat IDs and sites in it. Keep it outside the repo.
      sudo docker compose -f deploy/compose.yml exec -T postgres pg_restore -U vitals -d vitals --single-transaction --exit-on-error
    ```
 
-6. Do steps 4 and 5 on the new server. Redis starts empty, and the worker fills it
+6. Do steps 4, 5 and 7 on the new server. Redis starts empty, and the worker fills it
    from the database.
 
 ## Stopping the containers
@@ -614,11 +725,11 @@ docker compose down -v  # also deletes the database, for good
 
 ## What's in the repo
 
-`apps/api` and `apps/web` are still placeholders:
+`apps/web` is still a placeholder:
 
 | Folder            | Purpose                                                             |
 | ----------------- | ------------------------------------------------------------------- |
-| `apps/api`        | Planned: REST API, sign-in and live updates                         |
+| `apps/api`        | REST API: sign-in, monitors, results and incidents                  |
 | `apps/worker`     | Schedules and runs the checks, saves results and sends alerts       |
 | `apps/web`        | Planned: dashboard and public status pages                          |
 | `packages/probe`  | Checks one site and times each stage (DNS, TCP, TLS, HTTP)          |

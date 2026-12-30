@@ -1,9 +1,27 @@
 #!/usr/bin/env bash
-# Checks that the worker image has what it needs, and no tests or secrets.
-#   deploy/check-image.sh [image]
+# Checks that an image has what it needs, and no tests, secrets or packages of
+# another app.
+#   deploy/check-image.sh worker
+#   deploy/check-image.sh api
 set -euo pipefail
 
-image=${1:-vitals-worker}
+app=${1:-}
+case $app in
+  worker)
+    needs=(apps/worker/src/take-due.lua apps/worker/scripts/add-site.ts
+      apps/worker/scripts/link-telegram.ts packages/alerts/src/index.ts)
+    foreign='apps/(api|web)/.*\.ts|node_modules/(express|zod)'
+    ;;
+  api)
+    needs=(apps/api/src/take-token.lua apps/api/scripts/invite.ts)
+    foreign='apps/(worker|web)/.*\.ts|packages/alerts/src|node_modules/bullmq'
+    ;;
+  *)
+    echo 'Usage: deploy/check-image.sh worker|api' >&2
+    exit 1
+    ;;
+esac
+image=vitals-$app
 failed=0
 
 pass() { echo "ok    $1"; }
@@ -32,8 +50,7 @@ echo "Our files in it:"
 grep -E '/[^/]+\.[^/]+$' <<<"$ours" | grep -v '/generated/' | sort | sed 's/^/  /'
 echo
 
-for file in apps/worker/src/index.ts apps/worker/src/take-due.lua \
-  apps/worker/scripts/add-site.ts apps/worker/scripts/link-telegram.ts \
+for file in "apps/$app/src/index.ts" "${needs[@]}" \
   packages/probe/src/address.ts packages/db/src/generated/client.ts; do
   if grep -qxF "/app/$file" <<<"$all"; then
     pass "has $file"
@@ -42,6 +59,8 @@ for file in apps/worker/src/index.ts apps/worker/src/take-due.lua \
   fi
 done
 
+expect_none 'nothing of another app' \
+  "$(grep -E "^/app/($foreign)$" <<<"$all" || true)"
 expect_none 'no test folder or test file' \
   "$(grep -E '/tests?(/|$)|\.test\.ts$' <<<"$ours" || true)"
 # The whole image, not only /app.
@@ -54,7 +73,7 @@ expect_none 'no development tools' \
 names=$(docker image inspect "$image" \
   --format '{{range .Config.Env}}{{println .}}{{end}}' | cut -d= -f1)
 expect_none 'no setting of ours is built in' \
-  "$(grep -E 'DATABASE|REDIS|POSTGRES|TELEGRAM|PASSWORD|TOKEN|SECRET' <<<"$names" || true)"
+  "$(grep -E 'DATABASE|REDIS|POSTGRES|TELEGRAM|GITHUB|PASSWORD|TOKEN|SECRET' <<<"$names" || true)"
 
 uid=$(docker run --rm --network none --entrypoint id "$image" -u)
 if [ "$uid" != 0 ]; then

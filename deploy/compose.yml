@@ -1,4 +1,4 @@
-# Production: the worker, Postgres and Redis on one server.
+# Production: the worker, the API, Postgres and Redis on one server.
 #
 # No service has "ports", so nothing here can be reached from outside.
 # "docker compose up" never changes the tables: "migrate" is in its own
@@ -82,12 +82,12 @@ services:
       target: worker
     environment:
       DATABASE_URL: *database-url
-      REDIS_URL: redis://redis:6379
+      REDIS_URL: &redis-url redis://redis:6379
       # It may be empty, and then alerts are off.
       TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN?run deploy/make-env.sh first}
     networks: [data, out]
     # Public DNS servers, so no private address has to be allowed for DNS.
-    dns: [1.1.1.1, 8.8.8.8]
+    dns: &dns [1.1.1.1, 8.8.8.8]
     init: true
     read_only: true
     cap_drop: [ALL]
@@ -97,15 +97,56 @@ services:
       postgres: { condition: service_healthy }
       redis: { condition: service_healthy }
 
-# The firewall finds the worker's traffic by these bridge names. Linux allows
-# at most 15 characters.
+  # Only this server can reach it. A proxy with HTTPS comes later.
+  api:
+    <<: *defaults
+    image: vitals-api
+    build:
+      <<: *build
+      target: api
+    environment:
+      DATABASE_URL: *database-url
+      REDIS_URL: *redis-url
+      API_HOST: 0.0.0.0
+      # All of these may be missing. Without the GitHub values only sign-in is off.
+      # deploy/set-github.sh sets those two.
+      GITHUB_CLIENT_ID: ${GITHUB_CLIENT_ID:-}
+      GITHUB_CLIENT_SECRET: ${GITHUB_CLIENT_SECRET:-}
+      PUBLIC_URL: ${PUBLIC_URL:-}
+      SIGN_UPS: ${SIGN_UPS:-closed}
+    # "out" is for GitHub.
+    networks: [data, out]
+    dns: *dns
+    init: true
+    read_only: true
+    cap_drop: [ALL]
+    # The API itself takes up to 8 s to stop.
+    stop_grace_period: 15s
+    depends_on:
+      postgres: { condition: service_healthy }
+      redis: { condition: service_healthy }
+    healthcheck:
+      # The image has no curl.
+      test:
+        - CMD
+        - node
+        - --eval
+        - "fetch('http://127.0.0.1:3001/health').then((r) => process.exit(r.ok ? 0 : 1), () => process.exit(1))"
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+      start_interval: 2s
+
+# The firewall finds the traffic of the worker and the API by these bridge
+# names. Linux allows at most 15 characters.
 networks:
   # Has no way to the internet.
   data:
     internal: true
     driver_opts:
       com.docker.network.bridge.name: vitals-data
-  # Only the worker is in it.
+  # Only the worker and the API are in it.
   out:
     enable_ipv6: true
     driver_opts:

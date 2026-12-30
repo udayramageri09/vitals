@@ -28,6 +28,7 @@ datasource db {
 //   notifications_one_end_check          not both sent and failed
 //   notifications_waiting_idx            partial index: messages that are
 //                                        not sent and not given up
+//   sessions_token_hash_check            exactly 32 bytes, so never a token
 //   check_results_failure_reason_check   failure_reason is null only when ok
 //   check_results PARTITION BY RANGE     one partition per UTC day; the
 //                                        partitions are not in migrations
@@ -80,8 +81,24 @@ model User {
   createdAt      DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
 
   monitors Monitor[]
+  sessions Session[]
 
   @@map("users")
+}
+
+// Who is signed in. The row is deleted when the user signs out.
+model Session {
+  // The SHA-256 hash of the token. The token itself is only in the cookie.
+  tokenHash Bytes    @id @map("token_hash")
+  userId    Int      @map("user_id")
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+  expiresAt DateTime @map("expires_at") @db.Timestamptz(3)
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+  @@index([expiresAt])
+  @@map("sessions")
 }
 
 model Monitor {

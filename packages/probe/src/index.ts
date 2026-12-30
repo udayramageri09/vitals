@@ -1,5 +1,5 @@
 export { probe } from './probe.ts';
-export { targetHost } from './target.ts';
+export { isPublicTarget, normalizeTarget, targetHost } from './target.ts';
 export type {
   FailureReason,
   ProbeInput,

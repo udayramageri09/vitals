@@ -44,6 +44,24 @@ test('production publishes no ports', () => {
   expect(compose).not.toMatch(/^\s*['"]?(ports|network_mode)['"]?\s*:/m);
 });
 
+test('production has one image for each app that runs', () => {
+  const targets = [
+    ...readRepoFile('Dockerfile').matchAll(/^FROM \S+ AS (\S+)/gm),
+  ]
+    .map((match) => match[1])
+    .filter((name) => name !== 'base');
+  const compose = readRepoFile('deploy/compose.yml');
+
+  expect(targets).toEqual(['migrate', 'worker', 'api']);
+  for (const target of targets) {
+    expect(compose).toMatch(
+      new RegExp(
+        `image: vitals-${target}\n\\s+build:\n.*\n\\s+target: ${target}\n`,
+      ),
+    );
+  }
+});
+
 test.each([
   ['no image at all', 'services:\n'],
   ['only another image', '    image: redis:8.12-alpine\n'],

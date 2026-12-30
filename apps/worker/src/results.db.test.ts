@@ -131,14 +131,14 @@ test('a repeat gets the first row back and does not change it', async () => {
 test('a result keeps the version of the target that was read', async () => {
   const before = await readCheck(db, run);
   if (before.state !== 'ready') throw new Error(before.state);
-  await editTarget(db, run.monitorId, 'http://127.0.0.1:2/');
+  await editTarget(db, run.monitorId, 'http://new.test/');
 
   await saveResult(db, run, down, before.target.targetVersion);
 
   expect(await db.checkResult.findMany()).toMatchObject([{ targetVersion: 1 }]);
   const next = { ...run, scheduledAt: new Date('2026-01-01T10:01:00Z') };
   expect(await readCheck(db, next)).toMatchObject({
-    target: { target: 'http://127.0.0.1:2/', targetVersion: 2 },
+    target: { target: 'http://new.test/', targetVersion: 2 },
   });
 });
 

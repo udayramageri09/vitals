@@ -27,7 +27,7 @@ beforeEach(async () => {
     data: {
       name: 'Example',
       type: 'http',
-      target: 'http://127.0.0.1:1/',
+      target: 'http://old.test/',
       user: {
         create: { githubId: 1n, login: 'uday', telegramChatId: '42' },
       },
@@ -317,7 +317,7 @@ test('an outage stores one message when it opens and one when it closes', async 
       kind: 'down',
       chatId: '42',
       text:
-        'DOWN: Example (127.0.0.1)\nReason: connecting took too long\n' +
+        'DOWN: Example (old.test)\nReason: connecting took too long\n' +
         'Since: 2026-01-01 10:00:00 UTC',
       attempts: 0,
       sentAt: null,
@@ -328,7 +328,7 @@ test('an outage stores one message when it opens and one when it closes', async 
       kind: 'up',
       chatId: '42',
       text:
-        'BACK UP: Example (127.0.0.1)\nThe outage lasted 30 s.\n' +
+        'BACK UP: Example (old.test)\nThe outage lasted 30 s.\n' +
         'From: 2026-01-01 10:00:00 UTC\nTo: 2026-01-01 10:00:30 UTC',
     },
   ]);
@@ -446,10 +446,10 @@ test('a site that worked and is then blocked has one incident and two messages',
   const messages = await db.notification.findMany({ orderBy: { id: 'asc' } });
   expect(messages.map(({ text }) => text.split('\n').slice(0, 2))).toEqual([
     [
-      'DOWN: Example (127.0.0.1)',
+      'DOWN: Example (old.test)',
       'Reason: the site leads to an address that is not public, so Vitals does not check it',
     ],
-    ['BACK UP: Example (127.0.0.1)', 'The outage lasted 1 min.'],
+    ['BACK UP: Example (old.test)', 'The outage lasted 1 min.'],
   ]);
 });
 
@@ -465,8 +465,7 @@ test('blocked checks do not close the incident of a site that never worked', asy
   expect(await db.notification.count()).toBe(1);
 });
 
-const edit = (target = 'http://127.0.0.1:2/') =>
-  editTarget(db, monitorId, target);
+const edit = (target = 'http://new.test/') => editTarget(db, monitorId, target);
 const FAIL = 'tcp_timeout';
 
 test('an edit during an outage ends the incident and cancels its message', async () => {
@@ -545,8 +544,8 @@ test('a site that worked before the edit does not make the new one count as work
   expect(await states()).toMatchObject([{ wasUp: false }]);
 });
 
-/** Resolves once a session waits for a lock that another one holds. */
-const waitForBlocked = () =>
+/** Resolves once this many sessions wait for a lock that another one holds. */
+const waitForBlocked = (blocked = 1) =>
   expect
     .poll(
       () => db.$queryRaw`
@@ -555,7 +554,7 @@ const waitForBlocked = () =>
           AND cardinality(pg_blocking_pids(pid)) > 0`,
       { timeout: 3000 },
     )
-    .toEqual([{ blocked: 1 }]);
+    .toEqual([{ blocked }]);
 
 test('a result that waits for the lock during an edit is not applied', async () => {
   await check(0);
@@ -593,6 +592,7 @@ test('an edit that waits for a worker also ends what that worker opened', async 
   );
   await waitForBlocked();
   const editing = edit();
+  await waitForBlocked(2);
   await release();
   await Promise.all([applying, editing]);
 

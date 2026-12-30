@@ -1,5 +1,5 @@
-# The firewall for the worker, a second layer behind the guard in
-# packages/probe. deploy/install-firewall.sh installs it.
+# The firewall for the worker and the API. For the worker it is a second layer
+# behind the guard in packages/probe. deploy/install-firewall.sh installs it.
 #
 # It touches only its own table. Never add "flush ruleset" here: that would
 # also delete Docker's rules. A drop in this table is final, whatever Docker's

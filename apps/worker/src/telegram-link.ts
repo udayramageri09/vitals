@@ -75,11 +75,25 @@ export async function linkTelegram(options: LinkOptions): Promise<void> {
 }
 
 async function findUser(db: Db, login: string) {
-  const [user, another] = await askDb(db.user.findMany({ where: { login } }));
+  // GitHub ignores upper and lower case in logins.
+  const users = await askDb(
+    db.$queryRaw<
+      { id: number; githubId: bigint; telegramChatId: string | null }[]
+    >`
+      SELECT id, github_id AS "githubId", telegram_chat_id AS "telegramChatId"
+      FROM users
+      WHERE lower(login) = lower(${login}) ORDER BY id`,
+  );
+  const [user, another] = users;
   if (!user) throw new LinkError(`There is no user with the login "${login}".`);
   // A login can be renamed on GitHub and then taken by somebody else.
   if (another) {
-    throw new LinkError(`More than one user has the login "${login}".`);
+    const ids = users.map(({ githubId }) => githubId).join(' and ');
+    throw new LinkError(
+      `More than one user has the login "${login}": the GitHub IDs ${ids}. ` +
+        'It is unclear who is meant, so nothing was changed. Each of them ' +
+        'gets their current login once they sign in to Vitals.',
+    );
   }
   return user;
 }

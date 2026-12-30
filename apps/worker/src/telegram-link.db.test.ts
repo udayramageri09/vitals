@@ -251,11 +251,24 @@ test('stops at once if the login does not exist', async () => {
   expect(telegram.requests).toEqual([]);
 });
 
-test('stops if two users have the login', async () => {
-  await db.user.create({ data: { githubId: 3n, login: 'uday' } });
+test.each(['uday', 'UDAY'])(
+  'stops if somebody else has the login as %s',
+  async (login) => {
+    await db.user.create({ data: { githubId: 3n, login } });
 
-  await expect(link()).rejects.toThrow('More than one user');
-  expect(telegram.requests).toEqual([]);
+    await expect(link()).rejects.toThrow(
+      'More than one user has the login "uday": the GitHub IDs 1 and 3.',
+    );
+    expect(telegram.requests).toEqual([]);
+  },
+);
+
+test('upper and lower case do not matter, but _ is no wildcard', async () => {
+  await db.user.create({ data: { githubId: 3n, login: 'FRIEND_x' } });
+
+  await expect(link('friend-x')).rejects.toThrow('There is no user');
+  await expect(link('frien_')).rejects.toThrow('There is no user');
+  await expect(link('friend_X', 300)).rejects.toThrow('minutes are over');
 });
 
 test('says so if the bot can not write to the chat', async () => {

@@ -32,8 +32,29 @@ answer=$(timeout 20 bash -c 'sql "$1"' _ "
   stop 'No ping: the database does not answer.'
 
 case $answer in
-  't|f') "$deploy/ping.sh" HEARTBEAT_PING_URL ;;
+  't|f') ;;
   'f|'*) stop 'No ping: no check was saved in the last 3 minutes.' ;;
   't|t') stop 'No ping: a Telegram message has waited for more than 10 minutes.' ;;
   *) stop 'No ping: the database gave an unexpected answer.' ;;
 esac
+
+api_answers() {
+  local address
+  # Only the first update that brings the API: until that has built it, there is
+  # no container at all, and the update holds this lock.
+  if [ -z "$(compose ps --all --quiet api || echo unknown)" ] &&
+    ! flock --nonblock /run/lock/vitals.lock true; then
+    return 0
+  fi
+  address=$(api_address) || return 1
+  # An update replaces the container, so try for some seconds. /health also asks
+  # Postgres.
+  curl --disable --silent --fail --noproxy '*' --max-time 5 \
+    --retry 3 --retry-delay 2 --retry-connrefused --output /dev/null \
+    "http://$address/health"
+}
+export -f api_address api_answers
+timeout 30 bash -c api_answers 2>/dev/null ||
+  stop 'No ping: the API does not answer.'
+
+"$deploy/ping.sh" HEARTBEAT_PING_URL

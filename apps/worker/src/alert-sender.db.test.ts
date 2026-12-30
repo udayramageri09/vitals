@@ -16,6 +16,7 @@ import {
   startFakeTelegram,
   type TelegramReply,
 } from '../test/fake-telegram.ts';
+import { editTarget } from '../test/edit-target.ts';
 import { startAlertSender, type AlertSender } from './alert-sender.ts';
 import { applyResults } from './apply-results.ts';
 import { forgetPaused } from './paused.ts';
@@ -328,6 +329,47 @@ test('paused while a message is on its way: that is not an error', async () => {
   expect(telegram.requests).toHaveLength(2);
   expect(log.error).not.toHaveBeenCalled();
 });
+
+test.each([
+  ['Telegram takes it', 200],
+  ['Telegram fails', 502],
+  ['the chat is at its limit', 429],
+  ['the bot is blocked', 403],
+])(
+  'a target edited while its message is being sent: %s',
+  async (_name, status) => {
+    const id = await addMonitor();
+    await check(id, 0, false);
+    await check(id, 5, false);
+    const gate = Promise.withResolvers<void>();
+    const answer = status === 200 ? accept : reply(status, { ok: false });
+    telegram.answer = (response, request) =>
+      void gate.promise.then(() => answer(response, request));
+    startSender();
+    await vi.waitFor(() => expect(telegram.requests).toHaveLength(1));
+
+    // The edit doesn't wait for Telegram, which has not answered yet.
+    await editTarget(db, id, 'http://new.test/');
+    const cancelled = { sentAt: null, lastError: CANCELLED.edited };
+    expect(await messages()).toMatchObject([cancelled]);
+    gate.resolve();
+    telegram.answer = accept;
+    // The site works again, and another message shows that the sender does.
+    await check(id, 30, true);
+    await check(id, 35, true);
+    await addMessage('later');
+    await waitForDone();
+
+    // Not sent again, and no "back up" for an incident that was ended.
+    const [first, ...others] = received().map(({ text }) => text);
+    expect(first).toContain('a.test');
+    expect(others).toEqual(['later']);
+    expect((await messages())[0]).toMatchObject(cancelled);
+    expect(await db.incident.findFirst()).toMatchObject({
+      closeReason: 'edited',
+    });
+  },
+);
 
 test('a 429 waits as long as Telegram says, and other chats do not', async () => {
   await addMessage('limited', { chatId: '1' });

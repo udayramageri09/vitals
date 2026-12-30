@@ -10,6 +10,8 @@
 !packages/db/prisma.config.ts
 !packages/db/prisma
 
+!apps/api/src
+!apps/api/scripts
 !apps/worker/src
 !apps/worker/scripts
 !packages/*/src

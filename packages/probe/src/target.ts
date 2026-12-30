@@ -1,3 +1,5 @@
+import { isIP } from 'node:net';
+import { isLocalhostName, isPublicAddress } from './address.ts';
 import type { TargetType } from './types.ts';
 
 export interface ParsedTarget {
@@ -44,6 +46,32 @@ export function targetHost(type: TargetType, target: string): string | null {
   const host = parseTarget(type, target)?.host;
   // 'example.com.' is the same host as 'example.com'.
   return host?.replace(/\.$/, '') ?? null;
+}
+
+// The target written in one way, to save it and to recognise it again. Null when
+// it is not valid.
+export function normalizeTarget(
+  type: TargetType,
+  target: string,
+): string | null {
+  const parsed = parseTarget(type, target);
+  if (!parsed) return null;
+  if (type === 'http') {
+    const url = new URL(target);
+    url.hash = ''; // It is never sent to the site.
+    return url.href;
+  }
+  const { host, port } = parsed;
+  const written = host.includes(':') ? `[${host}]` : host;
+  return port === null ? written : `${written}:${port}`;
+}
+
+// False for a private IP, for localhost and for a target that is not valid. A
+// hostname can still lead to a private IP, so the probe checks every address.
+export function isPublicTarget(type: TargetType, target: string): boolean {
+  const host = targetHost(type, target);
+  if (host === null) return false;
+  return isIP(host) ? isPublicAddress(host) : !isLocalhostName(host);
 }
 
 function parseHttpUrl(value: string): ParsedTarget | null {

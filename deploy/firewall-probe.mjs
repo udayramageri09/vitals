@@ -1,4 +1,4 @@
-// Runs inside the worker container for check-firewall.sh, which sends it over
+// Runs inside the worker or API container for check-firewall.sh, which sends it over
 // stdin. It uses plain sockets, because the guard of the probe would refuse a
 // private address before the firewall sees it.
 import { Buffer } from 'node:buffer';
@@ -9,7 +9,8 @@ import process from 'node:process';
 
 const [command, ...args] = process.argv.slice(2);
 if (command === 'connect') await tryAll(args);
-else if (command === 'allowed') await checkAllowed(args);
+else if (command === 'worker') await checkWorker(args);
+else if (command === 'api') await checkApi();
 else throw new Error('Unknown command');
 process.exit(0);
 
@@ -47,7 +48,7 @@ function tryConnect(host, port, send) {
  * "ipv6", if the server has it, and "fake-token", to accept that Telegram
  * rejects the token.
  */
-async function checkAllowed(options) {
+async function checkWorker(options) {
   const src = `${process.cwd()}/apps/worker/src`;
   const { readOnlineUrls, readTelegram } = await import(`${src}/config.ts`);
   const { createTelegram } = await import(`${src}/telegram.ts`);
@@ -56,19 +57,7 @@ async function checkAllowed(options) {
   const { TELEGRAM_BOT_TOKEN, ONLINE_CHECK_URLS } = process.env;
   allowSlowConnections(); // As the worker does, or Telegram can look blocked.
 
-  const redis = await tryConnect('redis', 6379, 'PING\r\n');
-  report('Redis replies', redis === '+PONG', redis);
-  // Asks if it supports TLS. Any Postgres answers with S or N.
-  const question = Buffer.from([0, 0, 0, 8, 4, 210, 22, 47]);
-  const postgres = await tryConnect('postgres', 5432, question);
-  report('Postgres replies', /^[SN]$/.test(postgres), postgres);
-
-  for (const server of ['1.1.1.1', '8.8.8.8']) {
-    const resolver = new Resolver({ timeout: 2000, tries: 2 });
-    resolver.setServers([server]);
-    const answer = await resolver.resolve4('example.com').catch((e) => e.code);
-    report(`DNS server ${server}`, Array.isArray(answer), answer);
-  }
+  await checkDataAndDns();
 
   const sites = ['https://example.com/', ...readOnlineUrls(ONLINE_CHECK_URLS)];
   for (const target of sites) {
@@ -102,6 +91,38 @@ async function checkAllowed(options) {
     problem?.problem === 'bad_token' && options.includes('fake-token');
   const detail = problem ? problem.message : 'it accepts the token';
   report('Telegram', !problem || isExpected, detail);
+}
+
+/** Prints the same for everything that the API needs. */
+async function checkApi() {
+  await checkDataAndDns();
+  for (const [name, url] of [
+    ['GitHub sign-in', 'https://github.com/login'],
+    ['GitHub API', 'https://api.github.com/'],
+  ]) {
+    // Any answer proves that it can be reached.
+    const answer = await globalThis
+      .fetch(url, { signal: globalThis.AbortSignal.timeout(10_000) })
+      .then(({ status }) => `HTTP ${status}`)
+      .catch((error) => error.name);
+    report(name, answer.startsWith('HTTP'), answer);
+  }
+}
+
+async function checkDataAndDns() {
+  const redis = await tryConnect('redis', 6379, 'PING\r\n');
+  report('Redis replies', redis === '+PONG', redis);
+  // Asks if it supports TLS. Any Postgres answers with S or N.
+  const question = Buffer.from([0, 0, 0, 8, 4, 210, 22, 47]);
+  const postgres = await tryConnect('postgres', 5432, question);
+  report('Postgres replies', /^[SN]$/.test(postgres), postgres);
+
+  for (const server of ['1.1.1.1', '8.8.8.8']) {
+    const resolver = new Resolver({ timeout: 2000, tries: 2 });
+    resolver.setServers([server]);
+    const answer = await resolver.resolve4('example.com').catch((e) => e.code);
+    report(`DNS server ${server}`, Array.isArray(answer), answer);
+  }
 }
 
 function report(name, isOk, detail) {
