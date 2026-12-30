@@ -13,6 +13,8 @@ test('only the two database URLs are required, and only this machine can connect
     port: 3001,
     publicOrigin: 'http://localhost:3001',
     trustedProxy: null,
+    github: null,
+    signUps: 'closed',
   });
 });
 
@@ -35,6 +37,8 @@ test.each([
   ['TRUSTED_PROXY', '::/32'],
   ['TRUSTED_PROXY', '::ffff:0:0/96'],
   ['TRUSTED_PROXY', 'hunter2'],
+  ['SIGN_UPS', 'yes'],
+  ['SIGN_UPS', 'hunter2'],
   ['API_PORT', '70000'],
   ['API_PORT', 'hunter2'],
   ['PUBLIC_URL', 'hunter2'],
@@ -62,3 +66,19 @@ test.each(['172.20.0.5', '172.20.0.0/16', '::1', 'fd00:1::/64'])(
     expect(readConfig(env).trustedProxy).toBe(value);
   },
 );
+
+test('the GitHub values are used only together', () => {
+  const id = { GITHUB_CLIENT_ID: 'an-id' };
+  const secret = { GITHUB_CLIENT_SECRET: 'hunter2' };
+  const read = (env: object) => () => readConfig({ ...REQUIRED, ...env });
+
+  expect(read({ ...id, ...secret, SIGN_UPS: 'open' })()).toMatchObject({
+    github: { clientId: 'an-id', clientSecret: 'hunter2' },
+    signUps: 'open',
+  });
+  expect(read(id)).toThrow('GITHUB_CLIENT_SECRET is not set');
+  expect(read(secret)).toThrow('GITHUB_CLIENT_ID is not set');
+  const broken = read({ ...id, GITHUB_CLIENT_SECRET: 'hunter2 \n' });
+  expect(broken).toThrow('GITHUB_CLIENT_SECRET must not');
+  expect(broken).not.toThrow('hunter2');
+});

@@ -7,7 +7,9 @@ import { createApp, type AppOptions } from '../src/app.ts';
 export const ORIGIN = 'https://vitals.example';
 
 /** A Redis that lets every request through, for tests without limits. */
-const noLimits = { eval: () => Promise.resolve(0) };
+const noLimits = {
+  eval: () => Promise.resolve(0),
+} as unknown as AppOptions['redis'];
 
 /** The app on a free port of this machine, with everything that it logs. */
 export async function startApp(db: Db, options: Partial<AppOptions> = {}) {
@@ -17,6 +19,8 @@ export async function startApp(db: Db, options: Partial<AppOptions> = {}) {
     db,
     redis: noLimits,
     trustedProxy: null,
+    github: null,
+    signUps: 'closed',
     log: { info: add, error: add },
     publicOrigin: ORIGIN,
     ...options,

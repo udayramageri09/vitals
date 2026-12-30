@@ -5,7 +5,9 @@ import { createDb } from '@vitals/db';
 import { createApp } from './app.ts';
 import { readConfig, type Config } from './config.ts';
 import { errorType } from './errors.ts';
-import { connectLimitRedis } from './rate-limit.ts';
+import { createGitHub } from './github.ts';
+import { connectRedis } from './redis.ts';
+import { CALLBACK_PATH } from './sign-in.ts';
 
 /**
  * Postgres allows 100. The worker uses up to 10, and one more for its partition
@@ -35,7 +37,11 @@ const db = createDb(config.databaseUrl, {
   maxConnections: MAX_DB_CONNECTIONS,
   queryTimeoutMs: QUERY_TIMEOUT_MS,
 });
-const redis = connectLimitRedis(config.redisUrl);
+const redis = connectRedis(config.redisUrl);
+const github =
+  config.github &&
+  createGitHub(config.github, config.publicOrigin + CALLBACK_PATH);
+if (!github) console.log('GITHUB_CLIENT_ID is not set, so sign-in is off.');
 const server = createServer(
   { requestTimeout: REQUEST_MS, headersTimeout: REQUEST_MS },
   createApp({
@@ -44,6 +50,8 @@ const server = createServer(
     log: console,
     publicOrigin: config.publicOrigin,
     trustedProxy: config.trustedProxy,
+    github,
+    signUps: config.signUps,
   }),
 );
 server.on('error', (error) => {

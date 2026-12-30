@@ -10,7 +10,8 @@
   },
   "scripts": {
     "typecheck": "tsc",
-    "start": "node --env-file=../../.env src/index.ts"
+    "start": "node --env-file=../../.env src/index.ts",
+    "invite": "node --env-file=../../.env scripts/invite.ts"
   },
   "devDependencies": {
     "@types/express": "5.0.6"

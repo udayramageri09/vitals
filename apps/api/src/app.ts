@@ -1,4 +1,3 @@
-import type { Db } from '@vitals/db';
 import express, { type Express } from 'express';
 import { errorHandler, notFound } from './errors.ts';
 import { health } from './health.ts';
@@ -9,19 +8,21 @@ import { checkOrigin } from './origin.ts';
 import { createRateLimits, type RateLimitOptions } from './rate-limit.ts';
 import { securityHeaders } from './security-headers.ts';
 import { requireSession, signOut } from './sessions.ts';
+import { CALLBACK_PATH, createSignIn, type SignInOptions } from './sign-in.ts';
 
-export interface AppOptions extends RateLimitOptions {
-  db: Db;
-  /** Where users open Vitals, such as https://example.com. */
-  publicOrigin: string;
-  /** The proxy in front of the API, as an IP or a range. Null without one. */
-  trustedProxy: string | null;
-}
+export type AppOptions = RateLimitOptions &
+  SignInOptions & {
+    /** Where users open Vitals, such as https://example.com. */
+    publicOrigin: string;
+    /** The proxy in front of the API, as an IP or a range. Null without one. */
+    trustedProxy: string | null;
+  };
 
 /** The whole API, without a port. The order of these lines matters. */
 export function createApp(options: AppOptions): Express {
   const { db, log, publicOrigin, trustedProxy } = options;
   const limits = createRateLimits(options);
+  const signIn = createSignIn(options);
   const app = express();
   app.disable('x-powered-by');
   // Replies are never cached, so nothing would use it.
@@ -41,6 +42,8 @@ export function createApp(options: AppOptions): Express {
   app.get('/health', health(db));
   app.post('/auth/sign-out', signOut(db));
   app.use('/auth/github', limits.signIn);
+  app.get('/auth/github', signIn.start);
+  app.get(CALLBACK_PATH, signIn.callback);
 
   // For every route below, so none can be forgotten.
   app.use('/api', requireSession(db), limits.user);

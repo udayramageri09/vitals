@@ -1,5 +1,6 @@
 import { isIP } from 'node:net';
 import { ipv6Groups } from './client-address.ts';
+import type { GitHubSettings } from './github.ts';
 
 export interface Config {
   databaseUrl: string;
@@ -10,6 +11,9 @@ export interface Config {
   publicOrigin: string;
   /** The only address whose X-Forwarded-For is believed. */
   trustedProxy: string | null;
+  /** Null if neither value is set, so nobody can sign in. */
+  github: GitHubSettings | null;
+  signUps: 'open' | 'closed';
 }
 
 /** Throws if a value is missing or wrong. Errors never show the value. */
@@ -22,6 +26,8 @@ export function readConfig(env: NodeJS.ProcessEnv): Config {
     port: readPort(env.API_PORT),
     publicOrigin: readPublicOrigin(env.PUBLIC_URL),
     trustedProxy: readTrustedProxy(env.TRUSTED_PROXY),
+    github: readGitHub(env.GITHUB_CLIENT_ID, env.GITHUB_CLIENT_SECRET),
+    signUps: readSignUps(env.SIGN_UPS),
   };
 }
 
@@ -75,6 +81,31 @@ function readPublicOrigin(value: string | undefined): string {
     );
   }
   return url.origin;
+}
+
+/** Both or neither: with only one, every sign-in would fail at GitHub. */
+function readGitHub(
+  clientId: string | undefined,
+  clientSecret: string | undefined,
+): GitHubSettings | null {
+  if (!clientId && !clientSecret) return null;
+  for (const [name, value] of [
+    ['GITHUB_CLIENT_ID', clientId],
+    ['GITHUB_CLIENT_SECRET', clientSecret],
+  ] as const) {
+    if (!value) throw new Error(`${name} is not set. Add it to .env.`);
+    if (!/^[\x21-\x7e]{1,200}$/.test(value)) {
+      throw new Error(`${name} must not have spaces or special characters.`);
+    }
+  }
+  return { clientId: clientId!, clientSecret: clientSecret! };
+}
+
+/** Closed by default, so a missing setting lets nobody in. */
+function readSignUps(value: string | undefined): 'open' | 'closed' {
+  if (!value || value === 'closed') return 'closed';
+  if (value === 'open') return 'open';
+  throw new Error('SIGN_UPS must be open or closed.');
 }
 
 /** 0 means any free port, which only tests need. */

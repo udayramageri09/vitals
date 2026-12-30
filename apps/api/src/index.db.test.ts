@@ -150,7 +150,9 @@ test('it ends with an error if a setting is missing or the port is taken', async
   const missing = startApi({ DATABASE_URL: '' });
 
   expect(await taken.exitCode()).toBe(1);
-  expect(taken.output()).toBe("The API can't start: Error (EADDRINUSE)\n");
+  expect(taken.output()).toMatch(
+    /The API can't start: Error \(EADDRINUSE\)\n$/,
+  );
   expect(await missing.exitCode()).toBe(1);
   expect(missing.output()).toBe('DATABASE_URL is not set. Add it to .env.\n');
 });
@@ -234,4 +236,32 @@ test('it starts and stops without Redis, and never shows its password', async ()
   expect(await api.exitCode()).toBe(0);
   expect(api.output()).toContain('Rate limits are off');
   expect(api.output()).not.toContain('hunter2');
+});
+
+test('without GitHub values sign-in is off, and with them it leads to GitHub', async () => {
+  const off = startApi();
+  const on = startApi({
+    GITHUB_CLIENT_ID: 'an-id',
+    GITHUB_CLIENT_SECRET: 'hunter2',
+    PUBLIC_URL: 'https://vitals.example',
+  });
+  const ask = async (api: typeof on) =>
+    fetch(`http://127.0.0.1:${await api.port()}/auth/github`, {
+      redirect: 'manual',
+    });
+
+  expect(await (await ask(off)).json()).toMatchObject({
+    error: { code: 'sign_in_off' },
+  });
+  expect(off.output()).toContain('sign-in is off');
+  const response = await ask(on);
+  const url = new URL(response.headers.get('location')!);
+  expect(url.origin + url.pathname).toBe(
+    'https://github.com/login/oauth/authorize',
+  );
+  expect(url.searchParams.get('redirect_uri')).toBe(
+    'https://vitals.example/auth/github/callback',
+  );
+  expect(response.headers.get('location')).not.toContain('hunter2');
+  expect(on.output()).not.toMatch(/hunter2|sign-in is off/);
 });

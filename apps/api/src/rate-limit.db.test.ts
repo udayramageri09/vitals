@@ -9,13 +9,13 @@ import { checkTestRedisUrl } from '../../worker/test/redis-url.ts';
 import { connectTestRedis, resetRedis } from '../../worker/test/redis.ts';
 import { startApp, type ErrorBody, type TestApp } from '../test/start-app.ts';
 import type { AppOptions } from './app.ts';
-import { connectLimitRedis } from './rate-limit.ts';
+import { connectRedis } from './redis.ts';
 import { startSession } from './sessions.ts';
 
 const db = createDb(testTarget().url);
 const admin = connectTestRedis();
 /** With the real settings, such as the short time limit. */
-const redis = connectLimitRedis(checkTestRedisUrl(process.env.TEST_REDIS_URL));
+const redis = connectRedis(checkTestRedisUrl(process.env.TEST_REDIS_URL));
 const HIGH = { ip: 1000, signIn: 1000, user: 1000, changes: 1000 };
 const apps: TestApp[] = [];
 
@@ -242,12 +242,12 @@ test('changes have a lower limit, and reading still works after it', async () =>
 test('starting a sign-in has its own limit for each IP', async () => {
   const app = await start({ signIn: 2 });
 
-  // The routes come with the GitHub sign-in.
+  // 503, because this app has no GitHub values.
   expect(
     await statuses(3, (i) =>
       app.request(`/auth/github${i ? '/callback' : ''}`),
     ),
-  ).toEqual([404, 404, 429]);
+  ).toEqual([503, 503, 429]);
   expect((await app.request('/nothing')).status).toBe(404);
 });
 

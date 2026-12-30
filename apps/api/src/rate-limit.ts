@@ -1,6 +1,6 @@
 import { readFileSync } from 'node:fs';
 import type { RequestHandler, Response } from 'express';
-import { Redis } from 'ioredis';
+import type { Redis } from 'ioredis';
 import { clientAddress } from './client-address.ts';
 import { ApiError, errorType } from './errors.ts';
 import type { Log } from './log.ts';
@@ -20,8 +20,6 @@ const PER_MINUTE = {
 };
 export type PerMinute = typeof PER_MINUTE;
 
-/** The longest a request waits for Redis, which is normally about 1 ms. */
-const REDIS_MS = 200;
 /** While Redis doesn't work, only one request in this time tries it. */
 const RETRY_MS = 1000;
 
@@ -29,20 +27,6 @@ const takeTokenScript = readFileSync(
   new URL('./take-token.lua', import.meta.url),
   'utf8',
 );
-
-/** A connection that gives up quickly. The caller closes it. */
-export function connectLimitRedis(url: string): Redis {
-  const redis = new Redis(url, {
-    commandTimeout: REDIS_MS,
-    // Without a connection, fail at once instead of waiting for one.
-    enableOfflineQueue: false,
-    maxRetriesPerRequest: 0,
-    retryStrategy: (attempt) => Math.min(attempt * 200, 2000),
-  });
-  // Without a listener, every attempt to reconnect would be printed.
-  redis.on('error', () => {});
-  return redis;
-}
 
 export interface RateLimitOptions {
   redis: Pick<Redis, 'eval'>;
