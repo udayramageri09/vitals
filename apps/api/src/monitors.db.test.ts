@@ -463,13 +463,18 @@ test('a PATCH can not give a monitor away or raise a limit', async () => {
   expect(await db.monitor.findFirst()).toMatchObject({ userId: 1 });
 });
 
-/** Every route for one monitor. Later routes are added here. */
+/** Every route for one monitor. */
 const ROUTES: [method: string, path: string, body?: object][] = [
   ['GET', ''],
   ['PATCH', '', { name: 'Mine now' }],
   ['PATCH', '', { isActive: false }],
   ['PATCH', '', { target: 'https://mine.example.com/' }],
   ['DELETE', ''],
+  ['GET', '/results'],
+  ['GET', '/incidents'],
+  // Also with a wrong query, or the reply would tell that it exists.
+  ['GET', '/results?limit=0'],
+  ['GET', '/incidents?limit=0'],
 ];
 
 test.each(ROUTES)(
@@ -496,7 +501,8 @@ test.each(ROUTES)(
     expect(await db.monitor.findMany()).toEqual(before);
     // The owner still can.
     const own = await uday(method, `/api/monitors/${id}${path}`, body);
-    expect(own.status).toBeLessThan(300);
+    const good = method === 'DELETE' ? 204 : 200;
+    expect(own.status).toBe(path.includes('limit=0') ? 400 : good);
   },
 );
 

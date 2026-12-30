@@ -1,6 +1,7 @@
 import express, { type Express } from 'express';
 import { errorHandler, notFound } from './errors.ts';
 import { health } from './health.ts';
+import { createHistory } from './history.ts';
 import { jsonBody } from './json-body.ts';
 import { logRequests } from './log.ts';
 import { me } from './me.ts';
@@ -25,6 +26,7 @@ export function createApp(options: AppOptions): Express {
   const limits = createRateLimits(options);
   const signIn = createSignIn(options);
   const monitors = createMonitors(db);
+  const history = createHistory(db);
   const app = express();
   app.disable('x-powered-by');
   // Replies are never cached, so nothing would use it.
@@ -55,6 +57,8 @@ export function createApp(options: AppOptions): Express {
   app.get('/api/monitors/:id', monitors.get);
   app.patch('/api/monitors/:id', monitors.edit);
   app.delete('/api/monitors/:id', monitors.remove);
+  app.get('/api/monitors/:id/results', history.results);
+  app.get('/api/monitors/:id/incidents', history.incidents);
 
   app.use(notFound);
   app.use(errorHandler(log));
