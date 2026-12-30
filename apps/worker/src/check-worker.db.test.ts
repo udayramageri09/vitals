@@ -1,4 +1,7 @@
-import { setTimeout as sleep } from 'node:timers/promises';
+import {
+  setImmediate as nextTurn,
+  setTimeout as sleep,
+} from 'node:timers/promises';
 import { createDb, maintainPartitions } from '@vitals/db';
 import {
   afterAll,
@@ -76,6 +79,13 @@ beforeEach(async () => {
 
 afterEach(async () => {
   for (const cleanUp of cleanUps.splice(0)) await cleanUp();
+  // A killed worker is not gone at once. The next test would count its wait as
+  // one of its own workers, or empty a table that it still writes to.
+  await waitForWaiting(0);
+  while (atWork.size > 0) {
+    await Promise.allSettled(atWork);
+    await nextTurn(); // A check may go on with its next step.
+  }
 });
 
 afterAll(async () => {
@@ -87,6 +97,18 @@ afterAll(async () => {
   await redis.quit();
   await listener.quit();
 });
+
+/** The steps of all checks that are running now, also in killed workers. */
+const atWork = new Set<Promise<unknown>>();
+function tracked<A extends unknown[], T>(step: (...args: A) => Promise<T>) {
+  return (...args: A): Promise<T> => {
+    const work = step(...args);
+    atWork.add(work);
+    const done = () => void atWork.delete(work);
+    work.then(done, done);
+    return work;
+  };
+}
 
 const never = () => new Promise<never>(() => {});
 
@@ -122,17 +144,23 @@ function startWorker({
     error: vi.fn<Console['error']>(),
   };
   const probed: string[] = [];
+  const real = createCheckParts({
+    db,
+    redis,
+    queue,
+    probe: localProbe,
+    isOnline: () => Promise.resolve(true),
+    alertsOn: false,
+    log,
+    onProbe: (run) => probed.push(runId(run)),
+  });
   const parts = {
-    ...createCheckParts({
-      db,
-      redis,
-      queue,
-      probe: localProbe,
-      isOnline: () => Promise.resolve(true),
-      alertsOn: false,
-      log,
-      onProbe: (run) => probed.push(runId(run)),
-    }),
+    ...real,
+    read: tracked(real.read),
+    probe: tracked(real.probe),
+    save: tracked(real.save),
+    publish: tracked(real.publish),
+    apply: tracked(real.apply),
     ...changes,
   };
   const worker = startCheckWorker({
@@ -338,8 +366,10 @@ test('never more than 5 checks on one host, with two workers', async () => {
   };
   site.ms = 200;
 
-  startWorker({ changes: { probe: counted } });
-  startWorker({ changes: { probe: counted } });
+  // Long locks: on a busy computer, a check could outlast a lock of 300 ms and
+  // would then rightly be done twice.
+  startWorker({ changes: { probe: counted }, times: LONG_LOCKS });
+  startWorker({ changes: { probe: counted }, times: LONG_LOCKS });
   for (const run of all) {
     await vi.waitFor(async () => expect(await stateOf(run)).toBe('completed'), {
       timeout: 15_000,
@@ -361,8 +391,11 @@ test('a job over its time limit fails and frees its monitor', async () => {
   });
   await waitForState(run, 'failed');
 
-  expect(worker.log.error).toHaveBeenCalledWith(
-    `Check ${runId(run)} failed: not finished after 0.3 s`,
+  // Redis knows it a moment before the worker does.
+  await vi.waitFor(() =>
+    expect(worker.log.error).toHaveBeenCalledWith(
+      `Check ${runId(run)} failed: not finished after 0.3 s`,
+    ),
   );
   expect(await rows()).toEqual([]);
   expect(await addJobs(queue, [nextRun(run)])).toBe(1);
