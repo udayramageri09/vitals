@@ -1,19 +1,25 @@
 import { once } from 'node:events';
 import type { AddressInfo } from 'node:net';
 import type { Db } from '@vitals/db';
-import { createApp } from '../src/app.ts';
+import { createApp, type AppOptions } from '../src/app.ts';
 
 /** Where the users of this app would open it. */
 export const ORIGIN = 'https://vitals.example';
 
+/** A Redis that lets every request through, for tests without limits. */
+const noLimits = { eval: () => Promise.resolve(0) };
+
 /** The app on a free port of this machine, with everything that it logs. */
-export async function startApp(db: Db) {
+export async function startApp(db: Db, options: Partial<AppOptions> = {}) {
   const lines: string[] = [];
   const add = (...values: unknown[]) => void lines.push(values.join(' '));
   const server = createApp({
     db,
+    redis: noLimits,
+    trustedProxy: null,
     log: { info: add, error: add },
     publicOrigin: ORIGIN,
+    ...options,
   }).listen(0, '127.0.0.1');
   await once(server, 'listening');
   const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;

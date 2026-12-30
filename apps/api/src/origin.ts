@@ -2,7 +2,7 @@ import type { RequestHandler } from 'express';
 import { ApiError } from './errors.ts';
 
 /** These must never change anything, so another site may cause them. */
-const SAFE_METHODS = new Set(['GET', 'HEAD', 'OPTIONS']);
+export const SAFE_METHODS = new Set(['GET', 'HEAD', 'OPTIONS']);
 
 /**
  * Protects against CSRF: another website that sends a request with the user's

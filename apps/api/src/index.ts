@@ -1,9 +1,11 @@
+import { once } from 'node:events';
 import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { createDb } from '@vitals/db';
 import { createApp } from './app.ts';
 import { readConfig, type Config } from './config.ts';
 import { errorType } from './errors.ts';
+import { connectLimitRedis } from './rate-limit.ts';
 
 /**
  * Postgres allows 100. The worker uses up to 10, and one more for its partition
@@ -13,6 +15,8 @@ const MAX_DB_CONNECTIONS = 10;
 const QUERY_TIMEOUT_MS = 5000;
 /** The longest a caller may take to send a request, headers included. */
 const REQUEST_MS = 15_000;
+/** The longest a start waits for Redis. */
+const REDIS_START_MS = 1000;
 /** How long running requests may still take once the API stops. */
 const GRACE_MS = 5000;
 /** The longest a shutdown may take. After it, the process just ends. */
@@ -31,20 +35,23 @@ const db = createDb(config.databaseUrl, {
   maxConnections: MAX_DB_CONNECTIONS,
   queryTimeoutMs: QUERY_TIMEOUT_MS,
 });
+const redis = connectLimitRedis(config.redisUrl);
 const server = createServer(
   { requestTimeout: REQUEST_MS, headersTimeout: REQUEST_MS },
-  createApp({ db, log: console, publicOrigin: config.publicOrigin }),
+  createApp({
+    db,
+    redis,
+    log: console,
+    publicOrigin: config.publicOrigin,
+    trustedProxy: config.trustedProxy,
+  }),
 );
 server.on('error', (error) => {
   console.error(`The API can't start: ${errorType(error)}`);
   process.exit(1);
 });
-server.listen(config.port, config.host, () => {
-  const { port } = server.address() as AddressInfo;
-  console.log(`API started on port ${port}.`);
-});
-
 let stopping = false;
+void start();
 for (const signal of ['SIGTERM', 'SIGINT'] as const) {
   // npm passes Ctrl+C on, so the same signal can arrive twice.
   process.on(signal, () => {
@@ -52,6 +59,20 @@ for (const signal of ['SIGTERM', 'SIGINT'] as const) {
     stopping = true;
     console.log(`Stopping (${signal}).`);
     void stop();
+  });
+}
+
+async function start(): Promise<void> {
+  try {
+    // Otherwise the first requests would have no limits.
+    await once(redis, 'ready', { signal: AbortSignal.timeout(REDIS_START_MS) });
+  } catch {
+    // Without Redis, Vitals works without limits.
+  }
+  if (stopping) return;
+  server.listen(config.port, config.host, () => {
+    const { port } = server.address() as AddressInfo;
+    console.log(`API started on port ${port}.`);
   });
 }
 
@@ -68,6 +89,7 @@ async function stop(): Promise<void> {
   await closed;
   clearTimeout(grace);
   clearInterval(idle);
+  redis.disconnect();
   try {
     await db.$disconnect();
   } catch (error) {

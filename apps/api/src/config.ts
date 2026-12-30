@@ -1,28 +1,62 @@
+import { isIP } from 'node:net';
+import { ipv6Groups } from './client-address.ts';
+
 export interface Config {
   databaseUrl: string;
+  redisUrl: string;
   host: string;
   port: number;
   /** Where users open Vitals, without a path or a slash at the end. */
   publicOrigin: string;
+  /** The only address whose X-Forwarded-For is believed. */
+  trustedProxy: string | null;
 }
 
 /** Throws if a value is missing or wrong. Errors never show the value. */
 export function readConfig(env: NodeJS.ProcessEnv): Config {
   return {
-    databaseUrl: readDatabaseUrl(env.DATABASE_URL),
+    databaseUrl: readUrl(env, 'DATABASE_URL', ['postgresql:', 'postgres:']),
+    redisUrl: readUrl(env, 'REDIS_URL', ['redis:', 'rediss:']),
     // Only this machine can connect. A container needs 0.0.0.0.
     host: env.API_HOST || '127.0.0.1',
     port: readPort(env.API_PORT),
     publicOrigin: readPublicOrigin(env.PUBLIC_URL),
+    trustedProxy: readTrustedProxy(env.TRUSTED_PROXY),
   };
 }
 
-function readDatabaseUrl(value: string | undefined): string {
-  if (!value) throw new Error('DATABASE_URL is not set. Add it to .env.');
-  const protocol = URL.parse(value)?.protocol;
-  if (protocol !== 'postgresql:' && protocol !== 'postgres:') {
+function readUrl(
+  env: NodeJS.ProcessEnv,
+  name: string,
+  protocols: string[],
+): string {
+  const value = env[name];
+  if (!value) throw new Error(`${name} is not set. Add it to .env.`);
+  if (!protocols.includes(URL.parse(value)?.protocol ?? '')) {
+    throw new Error(`${name} must be a URL that starts with ${protocols[0]}//`);
+  }
+  return value;
+}
+
+/**
+ * An IP or a range, such as 172.20.0.0/16. Not everything that Express accepts:
+ * "true" or a very large range would let any caller fake its address.
+ */
+function readTrustedProxy(value: string | undefined): string | null {
+  if (!value) return null;
+  const [address = '', bits, ...rest] = value.split('/');
+  const version = isIP(address);
+  const [least, most] = version === 4 ? [8, 32] : [32, 128];
+  const isRange =
+    bits === undefined ||
+    (/^\d{1,3}$/.test(bits) && Number(bits) >= least && Number(bits) <= most);
+  // All IPv4 addresses are inside ::/32 too, as ::ffff:1.2.3.4.
+  const isSafe =
+    version === 4 ||
+    (version === 6 && (value === '::1' || ipv6Groups(address)[0] !== '0'));
+  if (!isSafe || !isRange || rest.length > 0) {
     throw new Error(
-      'DATABASE_URL must be a URL that starts with postgresql://',
+      'TRUSTED_PROXY must be one IP, or a range from /8 (IPv6: /32).',
     );
   }
   return value;

@@ -1,26 +1,43 @@
 import { spawn, type ChildProcess } from 'node:child_process';
 import { once } from 'node:events';
-import { connect } from 'node:net';
+import { connect, createServer, type AddressInfo } from 'node:net';
 import { text } from 'node:stream/consumers';
 import { fileURLToPath } from 'node:url';
 import { createDb } from '@vitals/db';
-import { afterAll, afterEach, expect, test, vi } from 'vitest';
+import { afterAll, afterEach, beforeEach, expect, test, vi } from 'vitest';
 import { testTarget } from '../../../packages/db/test/test-url.ts';
+import { createProxy } from '../../worker/test/proxy.ts';
+import { checkTestRedisUrl } from '../../worker/test/redis-url.ts';
+import { connectTestRedis, resetRedis } from '../../worker/test/redis.ts';
 
 const DATABASE_URL = testTarget().url;
+const REDIS_URL = checkTestRedisUrl(process.env.TEST_REDIS_URL);
+const redis = connectTestRedis();
 const db = createDb(DATABASE_URL);
 const running: ChildProcess[] = [];
 
+// Every request here comes from the same IP.
+beforeEach(() => resetRedis(redis));
 afterEach(() => {
   for (const api of running.splice(0)) api.kill('SIGKILL');
 });
-afterAll(() => db.$disconnect());
+afterAll(async () => {
+  await db.$disconnect();
+  await resetRedis(redis);
+  await redis.quit();
+});
 
 /** Starts the real process. */
 function startApi(env: Record<string, string> = {}) {
   const program = fileURLToPath(new URL('index.ts', import.meta.url));
   const api = spawn(process.execPath, [program], {
-    env: { PATH: process.env.PATH, DATABASE_URL, API_PORT: '0', ...env },
+    env: {
+      PATH: process.env.PATH,
+      DATABASE_URL,
+      REDIS_URL,
+      API_PORT: '0',
+      ...env,
+    },
   });
   running.push(api);
   let output = '';
@@ -136,4 +153,85 @@ test('it ends with an error if a setting is missing or the port is taken', async
   expect(taken.output()).toBe("The API can't start: Error (EADDRINUSE)\n");
   expect(await missing.exitCode()).toBe(1);
   expect(missing.output()).toBe('DATABASE_URL is not set. Add it to .env.\n');
+});
+
+test('two API processes share one limit', async () => {
+  const ports = [await startApi().port(), await startApi().port()];
+  const start = performance.now();
+
+  const all = await Promise.all(
+    Array.from({ length: 400 }, (_, i) =>
+      fetch(`http://127.0.0.1:${ports[i % 2]}/nothing`),
+    ),
+  );
+
+  const seconds = (performance.now() - start) / 1000;
+  const allowed = all.filter(({ status }) => status === 404).length;
+  expect(all.filter(({ status }) => status === 429)).toHaveLength(
+    400 - allowed,
+  );
+  expect(allowed).toBeGreaterThanOrEqual(300);
+  // 5 tokens come back each second.
+  expect(allowed).toBeLessThanOrEqual(300 + Math.ceil(seconds * 5));
+});
+
+test('Redis goes down and comes back: no request fails, and two log lines', async () => {
+  const proxy = await createProxy(new URL(REDIS_URL));
+  await proxy.up();
+  const api = startApi({ REDIS_URL: proxy.url });
+  const url = `http://127.0.0.1:${await api.port()}/health`;
+  const ask = async () => expect((await fetch(url)).status).toBe(200);
+  const about = () =>
+    api
+      .output()
+      .split('\n')
+      .filter((line) => /^R(ate|edis)/.test(line));
+  await ask();
+  // The start waited for Redis, so the first request already had a limit.
+  expect(about()).toEqual([]);
+
+  await proxy.down();
+  for (let i = 0; i < 50; i++) await ask();
+  expect(about()).toEqual([expect.stringMatching(/^Rate limits are off, /)]);
+  await proxy.up();
+  await vi.waitFor(
+    async () => {
+      await ask();
+      expect(about()).toHaveLength(2);
+    },
+    { timeout: 8000, interval: 100 },
+  );
+  for (let i = 0; i < 20; i++) await ask();
+
+  expect(about()[1]).toBe('Redis works again, so rate limits are on.');
+  expect(about()).toHaveLength(2);
+  api.stop('SIGTERM');
+  expect(await api.exitCode()).toBe(0);
+  await proxy.down();
+}, 20_000);
+
+test('a Redis that never answers holds up the start for 1 s only', async () => {
+  const silent = createServer(() => {}).listen(0, '127.0.0.1');
+  await once(silent, 'listening');
+  const { port } = silent.address() as AddressInfo;
+  const api = startApi({ REDIS_URL: `redis://127.0.0.1:${port}` });
+
+  const url = `http://127.0.0.1:${await api.port()}/health`;
+
+  expect((await fetch(url)).status).toBe(200);
+  api.stop('SIGTERM');
+  expect(await api.exitCode()).toBe(0);
+  silent.close();
+});
+
+test('it starts and stops without Redis, and never shows its password', async () => {
+  const api = startApi({ REDIS_URL: 'redis://:hunter2@127.0.0.1:1' });
+  const response = await fetch(`http://127.0.0.1:${await api.port()}/health`);
+  expect(response.status).toBe(200);
+
+  api.stop('SIGTERM');
+
+  expect(await api.exitCode()).toBe(0);
+  expect(api.output()).toContain('Rate limits are off');
+  expect(api.output()).not.toContain('hunter2');
 });
