@@ -1,4 +1,4 @@
-import { createDb, lockMonitor } from '@vitals/db';
+import { CANCELLED, createDb, lockMonitor } from '@vitals/db';
 import {
   afterAll,
   afterEach,
@@ -222,6 +222,141 @@ const waitForBlocked = (blocked: number) =>
     )
     .toEqual([{ blocked }]);
 
+/** A monitor with an outage, whose message was not sent yet. */
+async function addDown(changes = {}): Promise<number> {
+  const { id } = await add(uday, changes);
+  await saveState(id, { status: 'down' });
+  await db.incident.create({
+    data: {
+      monitorId: id,
+      openedAt: at,
+      cause: 'tcp_timeout',
+      notifications: { create: { kind: 'down', chatId: '4242', text: 'x' } },
+    },
+  });
+  return id;
+}
+
+/** Everything that an edit of the target may change. */
+const everything = async () => ({
+  monitors: await db.monitor.findMany(),
+  states: await db.monitorState.findMany(),
+  incidents: await db.incident.findMany({ include: { notifications: true } }),
+});
+
+test('a new target ends the incident, its message and the state', async () => {
+  const id = await addDown();
+
+  const reply = await uday('PATCH', `/api/monitors/${id}`, {
+    target: 'https://NEW.example.com#top',
+    name: 'New',
+  });
+
+  const target = 'https://new.example.com/';
+  expect(reply).toMatchObject({
+    status: 200,
+    body: { monitor: { target, name: 'New', status: null } },
+  });
+  expect(await everything()).toMatchObject({
+    monitors: [{ target, name: 'New', targetVersion: 2 }],
+    states: [],
+    incidents: [
+      {
+        closedAt: expect.any(Date) as Date,
+        closeReason: 'edited',
+        notifications: [{ sentAt: null, lastError: CANCELLED.edited }],
+      },
+    ],
+  });
+});
+
+test('the same target, written in another way, changes nothing', async () => {
+  const id = await addDown();
+  // As if it was added with SQL.
+  await db.monitor.update({
+    where: { id },
+    data: { target: 'https://Example.com' },
+  });
+  const before = await everything();
+
+  for (const target of [
+    'https://example.com/#top',
+    'HTTPS://EXAMPLE.COM:443',
+  ]) {
+    const reply = await uday('PATCH', `/api/monitors/${id}`, { target });
+    expect(reply.status).toBe(200);
+  }
+
+  expect(await everything()).toEqual(before);
+});
+
+test.each([
+  ['a private target', { target: 'http://10.0.0.5/' }],
+  ['a target of another type', { target: 'example.com:443' }],
+  [
+    'a good target with a bad time',
+    { target: 'https://new.example.com/', timeoutMs: 30_000 },
+  ],
+])('%s changes nothing, also not the incident', async (_name, body) => {
+  const id = await addDown();
+  const before = await everything();
+
+  const reply = await uday('PATCH', `/api/monitors/${id}`, body);
+
+  expect([reply.status, errorOf(reply).code]).toEqual([400, 'invalid_input']);
+  expect(await everything()).toEqual(before);
+});
+
+test('if the new target can not be saved, the incident stays open', async () => {
+  const id = await addDown();
+  const before = await everything();
+  await db.$executeRaw`
+    ALTER TABLE monitors ADD CONSTRAINT test_no_edit
+    CHECK (target_version < 2) NOT VALID`;
+  cleanUps.push(async () => {
+    await db.$executeRaw`ALTER TABLE monitors DROP CONSTRAINT test_no_edit`;
+  });
+
+  const reply = await uday('PATCH', `/api/monitors/${id}`, {
+    target: 'https://new.example.com/',
+  });
+
+  expect(reply.status).toBe(500);
+  expect(await everything()).toEqual(before);
+});
+
+test('two new targets at once: both count, and the incident ends once', async () => {
+  const id = await addDown();
+  const release = await holdLock(id);
+  const targets = ['https://a.example.com/', 'https://b.example.com/'];
+  const edits = targets.map((target) =>
+    uday('PATCH', `/api/monitors/${id}`, { target }),
+  );
+  await waitForBlocked(2);
+  await release();
+
+  const replies = await Promise.all(edits);
+  expect(replies.map(({ status }) => status)).toEqual([200, 200]);
+  const { monitors, states, incidents } = await everything();
+  expect(monitors).toMatchObject([{ targetVersion: 3 }]);
+  expect(targets).toContain(monitors[0]!.target);
+  expect(states).toEqual([]);
+  expect(incidents).toMatchObject([{ closeReason: 'edited' }]);
+});
+
+test('the same new target twice at once counts as one edit', async () => {
+  const id = await addDown();
+  const release = await holdLock(id);
+  const edits = [1, 2].map(() =>
+    uday('PATCH', `/api/monitors/${id}`, { target: 'https://a.example.com/' }),
+  );
+  await waitForBlocked(2);
+  await release();
+
+  await Promise.all(edits);
+  expect(await db.monitor.findFirst()).toMatchObject({ targetVersion: 2 });
+});
+
 test('two edits at once can not make the timeout too long together', async () => {
   const { id } = await add(uday, { intervalSeconds: 60 });
   const release = await holdLock(id);
@@ -333,6 +468,7 @@ const ROUTES: [method: string, path: string, body?: object][] = [
   ['GET', ''],
   ['PATCH', '', { name: 'Mine now' }],
   ['PATCH', '', { isActive: false }],
+  ['PATCH', '', { target: 'https://mine.example.com/' }],
   ['DELETE', ''],
 ];
 

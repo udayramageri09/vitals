@@ -1,15 +1,19 @@
 import {
   isMonitorLimitError,
+  resetMonitor,
   TRANSACTION_WAIT_MS,
   type Db,
   type Transaction,
 } from '@vitals/db';
+import { normalizeTarget, type TargetType } from '@vitals/probe';
 import type { Request, RequestHandler, Response } from 'express';
 import { ApiError, nothingHere } from './errors.ts';
 import {
   checkTimes,
   readMonitorEdit,
   readNewMonitor,
+  readTarget,
+  type MonitorEdit,
 } from './monitor-input.ts';
 
 /** The largest ID that Postgres can hold. */
@@ -79,16 +83,10 @@ export function createMonitors(db: Db) {
   const edit: ById = async (request, response) => {
     const own = ownMonitor(request, response);
     const input = readMonitorEdit(request.body);
-    const monitor = await db.$transaction(
-      async (tx) => {
-        const saved = await lockOwnMonitor(tx, own);
-        if (!saved) throw nothingHere();
-        checkTimes({ ...saved, ...input });
-        // A worker ends the incident of a paused monitor, within about 10 s.
-        return tx.monitor.update({ where: own, data: input, select: FIELDS });
-      },
-      { maxWait: TRANSACTION_WAIT_MS, timeout: TRANSACTION_WAIT_MS },
-    );
+    const monitor = await db.$transaction((tx) => editMonitor(tx, own, input), {
+      maxWait: TRANSACTION_WAIT_MS,
+      timeout: TRANSACTION_WAIT_MS,
+    });
     response.json({ monitor: toReply(monitor) });
   };
 
@@ -121,14 +119,52 @@ function findMonitor(db: Db, own: OwnMonitor) {
 }
 
 /**
+ * Saves an edit. A new target is another site, so the monitor starts again from
+ * nothing. Its incident ends, and checks of the old target no longer count. Any
+ * other edit keeps all of that. For a pause, a worker ends the incident within
+ * about 10 s.
+ */
+async function editMonitor(
+  tx: Transaction,
+  own: OwnMonitor,
+  { target: typed, ...changes }: MonitorEdit,
+) {
+  const saved = await lockOwnMonitor(tx, own);
+  if (!saved) throw nothingHere();
+  checkTimes({ ...saved, ...changes });
+
+  const target = typed === undefined ? null : readTarget(saved.type, typed);
+  // The same site may have been saved in another way, by hand.
+  const isNew =
+    target !== null && target !== normalizeTarget(saved.type, saved.target);
+  if (isNew) await resetMonitor(tx, own.id, 'edited');
+  return tx.monitor.update({
+    where: own,
+    data: isNew
+      ? { ...changes, target, targetVersion: { increment: 1 } }
+      : changes,
+    select: FIELDS,
+  });
+}
+
+interface LockedMonitor {
+  type: TargetType;
+  target: string;
+  intervalSeconds: number;
+  timeoutMs: number;
+}
+
+/**
  * Takes the same lock as lockMonitor(), but never on the monitor of someone
  * else. Returns the values from after the wait, or null without such a monitor.
  */
-async function lockOwnMonitor(tx: Transaction, { id, userId }: OwnMonitor) {
-  const [monitor] = await tx.$queryRaw<
-    { intervalSeconds: number; timeoutMs: number }[]
-  >`
-    SELECT interval_seconds AS "intervalSeconds", timeout_ms AS "timeoutMs"
+async function lockOwnMonitor(
+  tx: Transaction,
+  { id, userId }: OwnMonitor,
+): Promise<LockedMonitor | null> {
+  const [monitor] = await tx.$queryRaw<LockedMonitor[]>`
+    SELECT type, target, interval_seconds AS "intervalSeconds",
+      timeout_ms AS "timeoutMs"
     FROM monitors
     WHERE id = ${id} AND user_id = ${userId} FOR NO KEY UPDATE`;
   return monitor ?? null;

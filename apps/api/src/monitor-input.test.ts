@@ -139,6 +139,8 @@ test('an edit without a change is refused', () => {
 test.each([
   ['isActive', { isActive: 'false' }],
   ['name', { name: null }],
+  ['target', { target: 5 }],
+  ['target', { target: 'a'.repeat(2001) }],
   ['userId', { userId: 2 }],
   ['targetVersion', { targetVersion: 2 }],
 ])('an edit refuses a wrong %s: %j', (field, body) => {

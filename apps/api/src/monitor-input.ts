@@ -58,6 +58,7 @@ const monitorEdit = z.strictObject(
   {
     name: name.optional(),
     type: z.never("The type can't be changed. Add a new monitor.").optional(),
+    target: target.optional(),
     intervalSeconds: intervalSeconds.optional(),
     timeoutMs: timeoutMs.optional(),
     /** False pauses the monitor. */

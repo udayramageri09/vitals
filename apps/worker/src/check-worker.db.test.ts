@@ -33,6 +33,7 @@ import { createOnlineTest } from './online.ts';
 import { forgetPaused } from './paused.ts';
 import { RESULTS_CHANNEL } from './publish.ts';
 import { addJobs, addRecheck, createCheckQueue } from './queue.ts';
+import { readCheck, saveResult } from './results.ts';
 import { TimeLimitError } from './time-limit.ts';
 
 const url = testTarget().url;
@@ -148,7 +149,7 @@ function startWorker({
     db,
     redis,
     queue,
-    probe: localProbe,
+    probe: probeOther,
     isOnline: () => Promise.resolve(true),
     alertsOn: false,
     log,
@@ -1062,8 +1063,14 @@ test.each(['paused', 'deleted'])(
   },
 );
 
-/** Another address of the same server, so that it counts as another site. */
-const otherSite = () => `http://127.0.0.2:${server.port}/`;
+/** Another site. The API refuses a private target, so it needs a name. */
+const otherSite = () => `http://other.test:${server.port}/`;
+/** Leads that name to the server of these tests. */
+const probeOther: CheckParts['probe'] = (input) =>
+  localProbe({
+    ...input,
+    target: input.target.replace('//other.test:', '//127.0.0.1:'),
+  });
 
 /** Holds up one part of the check until open() is called. */
 function gate() {
@@ -1083,7 +1090,8 @@ test.each([
   'between reading the target and the probe',
   'during the probe',
   'between the probe and saving',
-  'between saving and updating the state',
+  'between saving and publishing',
+  'between publishing and updating the state',
 ])(
   'a target that is edited %s: the old result does not count',
   async (when) => {
@@ -1096,7 +1104,7 @@ test.each([
       db,
       redis,
       queue,
-      probe: localProbe,
+      probe: probeOther,
       isOnline: () => Promise.resolve(true),
       alertsOn: false,
       log: console,
@@ -1122,7 +1130,13 @@ test.each([
           return real.save(...args);
         },
       },
-      'between saving and updating the state': {
+      'between saving and publishing': {
+        publish: async (...args: Parameters<CheckParts['publish']>) => {
+          await held.wait();
+          return real.publish(...args);
+        },
+      },
+      'between publishing and updating the state': {
         apply: async (r: Run) => {
           await held.wait();
           return real.apply(r);
@@ -1164,4 +1178,113 @@ test('a re-check queued before an edit is not done', async () => {
   await vi.waitFor(async () => expect(await job!.getState()).toBe('completed'));
   expect((await queue.getJob(job!.id!))?.returnvalue).toBe('state_changed');
   expect(worker.probed).toHaveLength(1);
+});
+
+test('a target that is edited before it is read: the new one is checked', async () => {
+  const run = await addMonitor();
+  await addJobs(queue, [run]);
+  const held = gate();
+  startWorker({
+    changes: {
+      read: async (r: Run) => {
+        await held.wait();
+        return readCheck(db, r);
+      },
+    },
+  });
+  await held.reached;
+
+  await editTarget(db, run.monitorId, otherSite());
+  held.open();
+  await waitForState(run, 'completed');
+
+  expect(await rows()).toMatchObject([{ ok: true, targetVersion: 2 }]);
+  expect(await theState()).toMatchObject({ status: 'up', wasUp: true });
+});
+
+test('a target that is edited just before its re-check is queued: that one is skipped', async () => {
+  site.status = 500;
+  const run = await addMonitor();
+  await addJobs(queue, [run]);
+  const held = gate();
+  const worker = startWorker({
+    changes: {
+      queueRecheck: async (r) => {
+        await held.wait();
+        await addRecheck(queue, r);
+      },
+    },
+  });
+  await held.reached;
+
+  await editTarget(db, run.monitorId, otherSite());
+  held.open();
+  await waitForState(run, 'completed');
+  const [job] = await rechecks();
+  await job!.promote();
+
+  await vi.waitFor(async () => expect(await job!.getState()).toBe('completed'));
+  expect((await queue.getJob(job!.id!))?.returnvalue).toBe('state_changed');
+  expect(worker.probed).toHaveLength(1);
+  expect(await db.monitorState.count()).toBe(0);
+});
+
+test.each([
+  ['before', 'edited'],
+  ['after', 'paused'],
+])(
+  'a target edited during a pause, %s the worker sees the pause',
+  async (when, closeReason) => {
+    site.status = 500;
+    const run = await addMonitor();
+    const { monitorId } = run;
+    await addJobs(queue, [run]);
+    startWorker();
+    await waitForState(run, 'completed');
+    await checkLater(run, 1);
+    expect(await db.incident.count({ where: { closedAt: null } })).toBe(1);
+
+    const setActive = (isActive: boolean) =>
+      db.monitor.update({ where: { id: monitorId }, data: { isActive } });
+    await setActive(false);
+    if (when === 'after') await forgetPaused(db);
+    await editTarget(db, monitorId, otherSite());
+    await forgetPaused(db);
+
+    // It stays paused, and its incident ended only once.
+    expect(await outcomeOf(await checkLater(run, 2))).toBe('paused');
+    expect(await db.incident.findMany()).toMatchObject([{ closeReason }]);
+    expect(await db.monitorState.count()).toBe(0);
+
+    // Once resumed, the new target starts from nothing.
+    await setActive(true);
+    await checkLater(run, 3);
+    expect(await theState()).toMatchObject({ status: 'suspect' });
+    expect(await db.incident.count()).toBe(1);
+  },
+);
+
+test('a pause, an edit and a resume during one check: its result does not count', async () => {
+  site.status = 500;
+  const run = await addMonitor();
+  await addJobs(queue, [run]);
+  const held = gate();
+  startWorker({
+    changes: {
+      save: async (...args) => {
+        await held.wait();
+        return saveResult(db, ...args);
+      },
+    },
+  });
+  await held.reached;
+
+  await db.monitor.updateMany({ data: { isActive: false } });
+  await editTarget(db, run.monitorId, otherSite());
+  await db.monitor.updateMany({ data: { isActive: true } });
+  held.open();
+  await waitForState(run, 'completed');
+
+  expect(await rows()).toMatchObject([{ targetVersion: 1 }]);
+  expect(await db.monitorState.count()).toBe(0);
 });
