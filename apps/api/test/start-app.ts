@@ -46,5 +46,10 @@ export async function startApp(db: Db, options: Partial<AppOptions> = {}) {
 export type TestApp = Awaited<ReturnType<typeof startApp>>;
 
 export interface ErrorBody {
-  error: { code: string; message: string; requestId: string };
+  error: {
+    code: string;
+    message: string;
+    fields?: Record<string, string>;
+    requestId: string;
+  };
 }

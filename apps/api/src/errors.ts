@@ -7,11 +7,19 @@ export class ApiError extends Error {
   readonly status: number;
   /** For programs, which must not depend on the message. Never change one. */
   readonly code: string;
+  /** What is wrong with each field of the input. */
+  readonly fields: Record<string, string> | undefined;
 
-  constructor(status: number, code: string, message: string) {
+  constructor(
+    status: number,
+    code: string,
+    message: string,
+    fields?: Record<string, string>,
+  ) {
     super(message);
     this.status = status;
     this.code = code;
+    this.fields = fields;
   }
 }
 
@@ -22,9 +30,13 @@ export const unavailable = () =>
     'Vitals has a problem right now. Try again soon.',
   );
 
+/** Also for what belongs to someone else, so nobody learns that it exists. */
+export const nothingHere = () =>
+  new ApiError(404, 'not_found', 'There is nothing here.');
+
 /** The last route, for every request that no other route has answered. */
 export const notFound: RequestHandler = () => {
-  throw new ApiError(404, 'not_found', 'There is nothing here.');
+  throw nothingHere();
 };
 
 /** Every error ends here, so all of them have the same format. */
@@ -33,7 +45,7 @@ export function errorHandler(log: Log): ErrorRequestHandler {
   // eslint-disable-next-line @typescript-eslint/no-unused-vars
   return (error: unknown, _request, response, _next) => {
     const { requestId } = response.locals;
-    const { status, code, message } = toApiError(error);
+    const { status, code, message, fields } = toApiError(error);
     if (status >= 500) {
       log.error(`Request ${requestId} failed: ${errorType(error)}`);
     }
@@ -42,7 +54,10 @@ export function errorHandler(log: Log): ErrorRequestHandler {
       response.destroy();
       return;
     }
-    response.status(status).json({ error: { code, message, requestId } });
+    // JSON leaves out the fields if there are none.
+    response
+      .status(status)
+      .json({ error: { code, message, fields, requestId } });
   };
 }
 

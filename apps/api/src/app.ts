@@ -4,6 +4,7 @@ import { health } from './health.ts';
 import { jsonBody } from './json-body.ts';
 import { logRequests } from './log.ts';
 import { me } from './me.ts';
+import { createMonitors } from './monitors.ts';
 import { checkOrigin } from './origin.ts';
 import { createRateLimits, type RateLimitOptions } from './rate-limit.ts';
 import { securityHeaders } from './security-headers.ts';
@@ -23,6 +24,7 @@ export function createApp(options: AppOptions): Express {
   const { db, log, publicOrigin, trustedProxy } = options;
   const limits = createRateLimits(options);
   const signIn = createSignIn(options);
+  const monitors = createMonitors(db);
   const app = express();
   app.disable('x-powered-by');
   // Replies are never cached, so nothing would use it.
@@ -48,6 +50,11 @@ export function createApp(options: AppOptions): Express {
   // For every route below, so none can be forgotten.
   app.use('/api', requireSession(db), limits.user);
   app.get('/api/me', me);
+  app.get('/api/monitors', monitors.list);
+  app.post('/api/monitors', monitors.add);
+  app.get('/api/monitors/:id', monitors.get);
+  app.patch('/api/monitors/:id', monitors.edit);
+  app.delete('/api/monitors/:id', monitors.remove);
 
   app.use(notFound);
   app.use(errorHandler(log));

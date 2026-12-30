@@ -1,5 +1,10 @@
 import { describe, expect, test } from 'vitest';
-import { parseTarget, targetHost } from './target.ts';
+import {
+  isPublicTarget,
+  normalizeTarget,
+  parseTarget,
+  targetHost,
+} from './target.ts';
 
 // Each type's way of writing the same host.
 const forms = [
@@ -119,4 +124,37 @@ test('different ways to write an IP are one host', () => {
 
 test('an invalid target has no host', () => {
   expect(targetHost('http', 'not a url')).toBeNull();
+});
+
+test.each([
+  ['http', 'HTTPS://Example.com:443#top', 'https://example.com/'],
+  ['http', 'http://example.com/a b?q=1#x', 'http://example.com/a%20b?q=1'],
+  ['tls', 'Example.com', 'example.com:443'],
+  ['tls', 'example.com:8443', 'example.com:8443'],
+  ['dns', 'bücher.example', 'xn--bcher-kva.example'],
+  ['tcp', '[2606:4700::0:1111]:053', '[2606:4700::1111]:53'],
+  ['tcp', 'example.com\0:80', 'example.com:80'],
+  ['dns', 'example.com\0', 'example.com'],
+  ['tcp', 'example.com', null],
+] as const)('a %s target %j is written as %j', (type, target, written) => {
+  expect(normalizeTarget(type, target)).toBe(written);
+  if (written) expect(normalizeTarget(type, written)).toBe(written);
+});
+
+describe.each(forms)('$type targets', ({ type, wrap }) => {
+  test.each([
+    ...['127.0.0.1', '127.1', '127.0.0.1.', '2130706433', '0x7f.1'],
+    ...['0177.0.0.1', '10.0.0.5', '169.254.169.254', '[::1]', '[fd00::1]'],
+    ...['[::ffff:10.0.0.5]', 'localhost', 'LOCALHOST.', 'app.localhost'],
+    'not a host',
+  ])('%s is not public', (host) => {
+    expect(isPublicTarget(type, wrap(host))).toBe(false);
+  });
+
+  test.each(['1.1.1.1', '[2606:4700::1111]', 'example.com', 'localhost.com'])(
+    '%s may be public',
+    (host) => {
+      expect(isPublicTarget(type, wrap(host))).toBe(true);
+    },
+  );
 });

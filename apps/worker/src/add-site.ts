@@ -1,6 +1,11 @@
 import { reasonText } from '@vitals/alerts';
 import { databaseProblem, isMonitorLimitError, type Db } from '@vitals/db';
-import { targetHost, type ProbeInput, type ProbeResult } from '@vitals/probe';
+import {
+  normalizeTarget,
+  targetHost,
+  type ProbeInput,
+  type ProbeResult,
+} from '@vitals/probe';
 
 const INTERVAL_SECONDS = 30;
 /** For the first check here, and for every later one. */
@@ -125,7 +130,7 @@ async function updateKnownSite(
   });
   // A site that was added with SQL may be written in another way.
   const known = user?.monitors.find(
-    (monitor) => normalizeUrl(monitor.target) === target,
+    (monitor) => normalizeTarget('http', monitor.target) === target,
   );
   if (!user || !known) return false;
 
@@ -154,7 +159,7 @@ function readSite(typed: AddSiteOptions['site']): Site {
         'most 39.',
     );
   }
-  const target = normalizeUrl(url);
+  const target = normalizeTarget('http', url);
   const host = target && targetHost('http', target);
   if (!target || !host) {
     throw invalid(
@@ -178,14 +183,6 @@ function readSite(typed: AddSiteOptions['site']): Site {
 
 function invalid(message: string): AddSiteError {
   return new AddSiteError(`${message} Nothing was saved.`);
-}
-
-/** Null if it isn't a URL that the probe accepts. */
-function normalizeUrl(value: string): string | null {
-  if (targetHost('http', value) === null) return null;
-  const url = new URL(value);
-  url.hash = ''; // It is never sent to the site.
-  return url.href;
 }
 
 function describeFailure({ host }: Site, result: ProbeResult): string {
