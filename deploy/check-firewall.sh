@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Tests the firewall from inside the running worker container:
+# Tests the firewall from inside the running worker and API containers, and that
+# no port is published:
 #   sudo deploy/check-firewall.sh
 #   sudo deploy/check-firewall.sh --fake-token   (for a rehearsal)
 #
@@ -31,11 +32,18 @@ fail() {
   failed=1
 }
 
-worker=$(docker compose -f compose.yml ps -q worker)
-if [ -z "$worker" ]; then
-  echo 'The worker is not running.' >&2
-  exit 1
-fi
+# container_of <service>: the ID of its running container.
+container_of() {
+  local id
+  id=$(docker compose -f compose.yml ps -q "$1")
+  if [ -z "$id" ]; then
+    echo "The $1 is not running." >&2
+    exit 1
+  fi
+  echo "$id"
+}
+worker=$(container_of worker)
+api=$(container_of api)
 if ! nft list table inet vitals >/dev/null 2>&1; then
   echo 'The firewall is not loaded.' >&2
   exit 1
@@ -87,7 +95,6 @@ counter_count() {
 ipv6=''
 if [ -n "$(ip -6 route show default)" ]; then ipv6=ipv6; fi
 
-echo '== Private and reserved ranges: the worker must not get out'
 # An address in each range, and the range as nft prints it. Those of 0.0.0.0/8,
 # 127.0.0.0/8 and 224.0.0.0/4 never leave the container or can't be routed.
 ranges4='
@@ -125,25 +132,33 @@ else
   echo 'skip  the IPv6 ranges: the server has no IPv6 route'
 fi
 
-declare -A before
-targets=()
-for entry in "${list[@]}"; do
-  read -r set address range <<<"$entry"
-  before[$range]=$(element_count "$set" "$range")
-  targets+=("$address/80")
-done
-results=$(probe_in "$worker" connect "${targets[@]}") || true
-for entry in "${list[@]}"; do
-  read -r set address range <<<"$entry"
-  result=$(awk -v a="$address" '$1 == a { print $3 }' <<<"$results")
-  after=$(element_count "$set" "$range")
-  text="$address: ${result:-the test did not run}, drops for $range ${before[$range]} -> $after"
-  if [ "$result" = no-answer ] && [ "$after" -gt "${before[$range]}" ]; then
-    pass "$text"
-  else
-    fail "$text"
-  fi
-done
+# check_blocked <service> <container>: it must not reach any private range.
+check_blocked() {
+  local entry set address range results result after text
+  local -A before=()
+  local targets=()
+  echo
+  echo "== Private and reserved ranges: the $1 must not get out"
+  for entry in "${list[@]}"; do
+    read -r set address range <<<"$entry"
+    before[$range]=$(element_count "$set" "$range")
+    targets+=("$address/80")
+  done
+  results=$(probe_in "$2" connect "${targets[@]}") || true
+  for entry in "${list[@]}"; do
+    read -r set address range <<<"$entry"
+    result=$(awk -v a="$address" '$1 == a { print $3 }' <<<"$results")
+    after=$(element_count "$set" "$range")
+    text="$address: ${result:-the test did not run}, drops for $range ${before[$range]} -> $after"
+    if [ "$result" = no-answer ] && [ "$after" -gt "${before[$range]}" ]; then
+      pass "$text"
+    else
+      fail "$text"
+    fi
+  done
+}
+check_blocked worker "$worker"
+check_blocked api "$api"
 
 echo
 echo '== The server itself, port 22: only a container outside the firewall gets in'
@@ -157,27 +172,48 @@ while read -r interface address; do
   counter=host_from_out
   if [ "$interface" = vitals-data ]; then counter=host_from_data; fi
   outside=$(ssh_from vitals-check "$address")
-  count=$(counter_count $counter)
-  inside=$(ssh_from "$worker" "$address")
-  after=$(counter_count $counter)
-  text="$(label "$interface" "$address"): outside $outside, worker $inside, $counter $count -> $after"
-  if [ "$outside" = connected ] && [ "$inside" = no-answer ] &&
-    [ "$after" -gt "$count" ]; then
-    pass "$text"
-  else
-    fail "$text"
-  fi
+  for service in worker api; do
+    count=$(counter_count $counter)
+    inside=$(ssh_from "${!service}" "$address")
+    after=$(counter_count $counter)
+    text="$(label "$interface" "$address"): outside $outside, $service $inside, $counter $count -> $after"
+    if [ "$outside" = connected ] && [ "$inside" = no-answer ] &&
+      [ "$after" -gt "$count" ]; then
+      pass "$text"
+    else
+      fail "$text"
+    fi
+  done
 done < <(ip -o addr show scope global |
   awk '$2 !~ /^(veth|br-)/ && !/ (tentative|deprecated|dadfailed)/ { sub("/.*", "", $4); print $2, $4 }')
 
 echo
-echo '== What the worker needs'
-allowed=$(probe_in "$worker" allowed $ipv6 $fake_token) || true
-echo "$allowed"
-# Telegram is the last line, so without it the test stopped halfway.
-if grep -q '^FAIL' <<<"$allowed" || ! grep -q '^ok    Telegram' <<<"$allowed"; then
-  failed=1
-fi
+# check_allowed <service> <container> <last test> [options]: without the last
+# line, the test stopped halfway.
+check_allowed() {
+  local output
+  echo "== What the $1 needs"
+  output=$(probe_in "$2" "$1" "${@:4}") || true
+  echo "$output"
+  if grep -q '^FAIL' <<<"$output" || ! grep -q "^ok    $3" <<<"$output"; then
+    failed=1
+  fi
+  echo
+}
+check_allowed worker "$worker" Telegram $ipv6 $fake_token
+check_allowed api "$api" 'GitHub API'
+
+echo '== Nothing can be reached from outside'
+# The name of each container, and the ports that it opens on the server.
+ports=$(docker compose -f compose.yml ps -q | xargs docker inspect --format \
+  '{{.Name}} {{.HostConfig.NetworkMode}}{{range .NetworkSettings.Ports}}{{range .}} {{.HostPort}}{{end}}{{end}}')
+while read -r name mode published; do
+  if [ "$mode" != host ] && [ -z "$published" ]; then
+    pass "${name#/} publishes no port"
+  else
+    fail "${name#/} can be reached: network $mode, ports ${published:-none}"
+  fi
+done <<<"$ports"
 
 echo
 if [ "$failed" = 1 ]; then
