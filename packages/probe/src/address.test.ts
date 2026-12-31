@@ -155,7 +155,7 @@ test('only loopback addresses can be allowed, and only those in the list', () =>
 
   for (const ip of ['127.0.0.1', '127.9.9.9', '::1']) {
     expect(checkAddresses([ip])).toBeNull();
-    expect(checkAddresses([ip], everything)).toEqual([ip]);
+    expect(checkAddresses([ip], { allowLoopback: everything })).toEqual([ip]);
   }
   for (const ip of [
     '10.0.0.5',
@@ -163,9 +163,49 @@ test('only loopback addresses can be allowed, and only those in the list', () =>
     '0.0.0.0',
     'fd00:ec2::254',
   ]) {
-    expect(checkAddresses([ip], everything)).toBeNull();
+    expect(checkAddresses([ip], { allowLoopback: everything })).toBeNull();
   }
-  expect(checkAddresses(['127.0.0.1'], one)).toEqual(['127.0.0.1']);
-  expect(checkAddresses(['127.0.0.2'], one)).toBeNull();
-  expect(checkAddresses(['127.0.0.1', '10.0.0.5'], one)).toBeNull();
+  expect(checkAddresses(['127.0.0.1'], { allowLoopback: one })).toEqual([
+    '127.0.0.1',
+  ]);
+  expect(checkAddresses(['127.0.0.2'], { allowLoopback: one })).toBeNull();
+  expect(
+    checkAddresses(['127.0.0.1', '10.0.0.5'], { allowLoopback: one }),
+  ).toBeNull();
+});
+
+test.each([
+  ['8.8.8.8', '8.8.8.8'],
+  ['2606:4700:4700::1111', '2606:4700:4700:0:0:0:0:1111'],
+  ['2606:4700:4700::ABCD', '2606:4700:4700::abcd'],
+  // The same IPv4 address, if the setting has it as IPv6.
+  ['::ffff:8.8.8.8', '8.8.8.8'],
+  ['::ffff:808:808', '8.8.8.8'],
+])('%s is blocked if our own server has it', (own, ip) => {
+  const options = { alsoBlocked: ['9.9.9.9', own] };
+
+  expect(checkAddresses([ip])).toEqual([ip]);
+  expect(checkAddresses([ip], options)).toBeNull();
+  expect(checkAddresses(['1.1.1.1', ip], options)).toBeNull();
+  // Only that one address.
+  expect(checkAddresses(['8.8.8.9', '2606:4700:4700::1112'], options)).toEqual([
+    '8.8.8.9',
+    '2606:4700:4700::1112',
+  ]);
+});
+
+test.each(['::ffff:8.8.8.8', '::ffff:808:808', '::FFFF:0808:0808'])(
+  'our own IPv4 address is blocked as %s too',
+  (ip) => {
+    expect(checkAddresses([ip], { alsoBlocked: ['8.8.8.8'] })).toBeNull();
+  },
+);
+
+test('our own address stays blocked if loopback is allowed', () => {
+  const allowLoopback = new BlockList();
+  allowLoopback.addSubnet('127.0.0.0', 8);
+
+  const options = { allowLoopback, alsoBlocked: ['127.0.0.2'] };
+  expect(checkAddresses(['127.0.0.1'], options)).toEqual(['127.0.0.1']);
+  expect(checkAddresses(['127.0.0.2'], options)).toBeNull();
 });

@@ -1,3 +1,4 @@
+import { isIP } from 'node:net';
 import type { TelegramSettings } from './telegram.ts';
 
 export interface Config {
@@ -9,6 +10,8 @@ export interface Config {
   logChecks: boolean;
   /** Sites that are asked for an answer to see if we are online ourselves. */
   onlineUrls: string[];
+  /** The public IPs of this server, which no check may connect to. */
+  ownAddresses: string[];
   /** Null if there is no bot token, so alerts are off. */
   telegram: TelegramSettings | null;
 }
@@ -33,6 +36,7 @@ export function readConfig(env: NodeJS.ProcessEnv): Config {
     checkConcurrency: readCheckConcurrency(env.CHECK_CONCURRENCY),
     logChecks: env.LOG_CHECKS === '1',
     onlineUrls: readOnlineUrls(env.ONLINE_CHECK_URLS),
+    ownAddresses: readOwnAddresses(env.OWN_ADDRESSES),
     telegram: readTelegram(env.TELEGRAM_BOT_TOKEN, env.TELEGRAM_API_URL),
   };
 }
@@ -91,6 +95,20 @@ export function readOnlineUrls(value: string | undefined): string[] {
     );
   }
   return urls;
+}
+
+/**
+ * One or more IPs, separated by commas. A server behind NAT, as at Azure, can't
+ * see its own public IP, so it has to be told.
+ */
+export function readOwnAddresses(value: string | undefined): string[] {
+  if (!value) return [];
+  const addresses = value.split(',').map((address) => address.trim());
+  // A zone, as in fe80::1%eth0, only has a meaning on one machine.
+  if (!addresses.every((ip) => isIP(ip) !== 0 && !ip.includes('%'))) {
+    throw new Error('OWN_ADDRESSES must be IPs, separated by commas.');
+  }
+  return addresses;
 }
 
 function readCheckConcurrency(value: string | undefined): number {

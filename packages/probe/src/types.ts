@@ -13,6 +13,9 @@ export interface ProbeInput {
 export interface ProbeOptions {
   // Ask these DNS servers instead of the system's, e.g. '127.0.0.1:5353'.
   dnsServers?: string[];
+  // IPs that are blocked too, although they are public: those of our own
+  // server. They win over allowLoopback.
+  alsoBlocked?: string[];
   // For tests only: certificates (PEM) to trust instead of the usual ones.
   ca?: string[];
   // For tests only: loopback addresses that may be connected to. Any other
