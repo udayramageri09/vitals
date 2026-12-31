@@ -51,7 +51,6 @@ beforeAll(async () => {
 
 beforeEach(async () => {
   siteHangs = false;
-  server.paths.length = 0;
   await queue.waitUntilReady();
   await resetRedis(redis);
   await resetDatabase(db);
@@ -69,10 +68,13 @@ beforeEach(async () => {
       intervalSeconds: 30,
     })),
   });
+  // Last, so a late request of the test before doesn't count.
+  server.paths.length = 0;
 });
 
-afterEach(() => {
-  for (const worker of workers.splice(0)) worker.kill('SIGKILL');
+afterEach(async () => {
+  // Until it is gone, a worker could still check the sites of the next test.
+  await Promise.all(workers.splice(0).map(killAndWait));
   for (const site of ownSites.splice(0)) site.close();
 });
 
@@ -97,6 +99,13 @@ async function useOwnSites(): Promise<void> {
       data: { target: `http://${host}:${site.port}/` },
     });
   }
+}
+
+async function killAndWait(worker: ChildProcess): Promise<void> {
+  if (worker.exitCode !== null || worker.signalCode !== null) return;
+  const exited = once(worker, 'exit');
+  worker.kill('SIGKILL');
+  await exited;
 }
 
 /** What npm start runs. */
