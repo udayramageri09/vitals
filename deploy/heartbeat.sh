@@ -3,6 +3,8 @@
 # Healthchecks.io, which sends an email when the pings stop. It prints only
 # problems:
 #   sudo journalctl -t vitals-heartbeat
+# If it was started with "bash -x", bash would print the server's address.
+set +x
 source "$(dirname "$(realpath "$0")")/common.sh"
 need_root
 
@@ -12,9 +14,21 @@ flock --nonblock 8 || stop 'No ping: the last heartbeat is still running.'
 
 # Something like "systemctl restart nftables" deletes our rules too.
 if ! nft list table inet vitals >/dev/null 2>&1; then
-  nft --file /etc/vitals/firewall.nft ||
+  load_firewall ||
     stop 'No ping: the firewall was missing, and could NOT be loaded.'
   stop 'No ping: the firewall was missing. It is loaded again.'
+fi
+
+# After a boot with a broken file, the own public IP is missing. That is no reason
+# to stop the ping: all other rules work, and so does the guard of the worker.
+read_own_address "$deploy/.env"
+if [ -n "$own_address" ] && ! own_address_loaded "$own_address"; then
+  if [ -z "$(own_address_problem "$own_address")" ] &&
+    own_rule "$own_address" | nft --file - 2>/dev/null; then
+    echo "The firewall did not have the server's own public address. It is loaded again."
+  else
+    echo "The firewall does NOT have the server's own public address, and it could not be loaded."
+  fi
 fi
 
 # There is no column for the time of saving, but that is at most a minute after

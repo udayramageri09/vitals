@@ -58,6 +58,13 @@ table inet vitals {
     }
   }
 
+  # The server's own public IP, which a VM behind NAT can't see. It is empty here
+  # because the IP must not be in git. deploy/set-public-ip.sh fills it.
+  set own4 {
+    type ipv4_addr
+  }
+  counter own_address { packets 0 bytes 0 }
+
   counter host_from_out { packets 0 bytes 0 }
   counter host_from_data { packets 0 bytes 0 }
   counter data_to_elsewhere { packets 0 bytes 0 }
@@ -71,6 +78,7 @@ table inet vitals {
     iifname "vitals-data" oifname "vitals-data" accept
     iifname "vitals-data" counter name data_to_elsewhere drop
 
+    iifname "vitals-out" ip daddr @own4 counter name own_address drop
     iifname "vitals-out" ip daddr @blocked4 drop
     iifname "vitals-out" ip6 daddr @blocked6 drop
   }

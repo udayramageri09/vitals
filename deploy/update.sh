@@ -7,6 +7,8 @@
 #
 # Everything is in functions, so bash has read the whole file before the pull
 # may change it. After the pull, the new version of this file takes over.
+# If it was started with "bash -x", bash would print the server's address.
+set +x
 source "$(dirname "$(realpath "$0")")/common.sh"
 
 step='the checks before the update'
@@ -67,7 +69,15 @@ before_pull() {
 }
 
 after_pull() {
-  local app works
+  local app works problem
+  # The worker refuses to start with a wrong one, so stop before that.
+  read_own_address "$deploy/.env"
+  if [ -n "$own_address" ]; then
+    problem=$(own_address_problem "$own_address")
+    if [ -n "$problem" ]; then
+      stop "OWN_ADDRESSES in deploy/.env $problem. Run sudo deploy/set-public-ip.sh"
+    fi
+  fi
   next 'build'
   # An image without a name is deleted when the build takes its name away, so
   # the last version that worked has its own name, "works".

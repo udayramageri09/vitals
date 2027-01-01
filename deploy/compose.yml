@@ -85,6 +85,9 @@ services:
       REDIS_URL: &redis-url redis://redis:6379
       # It may be empty, and then alerts are off.
       TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN?run deploy/make-env.sh first}
+      # The server's own public IP, which no check may connect to.
+      # deploy/set-public-ip.sh sets it.
+      OWN_ADDRESSES: ${OWN_ADDRESSES:-}
     networks: [data, out]
     # Public DNS servers, so no private address has to be allowed for DNS.
     dns: &dns [1.1.1.1, 8.8.8.8]

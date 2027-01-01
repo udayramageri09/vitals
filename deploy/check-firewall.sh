@@ -12,8 +12,8 @@
 
 # If it was started with "bash -x", bash would print the addresses.
 set +x
-set -euo pipefail
-cd "$(dirname "$(realpath "$0")")"
+source "$(dirname "$(realpath "$0")")/common.sh"
+cd "$deploy"
 
 fake_token=''
 case "$*" in
@@ -186,6 +186,47 @@ while read -r interface address; do
   done
 done < <(ip -o addr show scope global |
   awk '$2 !~ /^(veth|br-)/ && !/ (tentative|deprecated|dadfailed)/ { sub("/.*", "", $4); print $2, $4 }')
+
+echo
+echo "== The server's own public IP"
+# It is never printed. The probe gets it over stdin, in front of its own code.
+own_result() {
+  { printf 'globalThis.ownAddress = "%s";\n' "$own_address" && cat firewall-probe.mjs; } |
+    docker exec -i "$1" node --input-type=module - own 2>/dev/null || true
+}
+read_own_address .env
+if [ -z "$own_address" ]; then
+  fail 'it is not set, so it is not blocked. Run sudo deploy/set-public-ip.sh'
+elif [ -n "$(own_address_problem "$own_address")" ]; then
+  fail "OWN_ADDRESSES in deploy/.env $(own_address_problem "$own_address")"
+else
+  if own_rule "$own_address" | cmp -s - "$own_file"; then
+    pass 'it is saved for the next boot'
+  else
+    fail 'it is not saved for the next boot. Run sudo deploy/set-public-ip.sh'
+  fi
+  if own_address_loaded "$own_address"; then
+    pass 'the running firewall has it'
+  else
+    fail 'the running firewall does not have it'
+  fi
+  for service in worker api; do
+    count=$(counter_count own_address)
+    result=$(own_result "${!service}")
+    after=$(counter_count own_address)
+    text="$service: ${result:-the test did not run}, drops ${count:-none} -> ${after:-none}"
+    if [ "$result" = no-answer ] && [ "${after:-0}" -gt "${count:-0}" ]; then
+      pass "$text"
+    else
+      fail "$text"
+    fi
+  done
+  if [ "$(docker exec "$worker" sh -c 'printf %s "$OWN_ADDRESSES"')" = "$own_address" ]; then
+    pass 'the guard of the worker has it'
+  else
+    fail 'the guard of the worker does not have it'
+  fi
+fi
 
 echo
 # check_allowed <service> <container> <last test> [options]: without the last

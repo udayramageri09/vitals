@@ -9,7 +9,10 @@ import process from 'node:process';
 
 const [command, ...args] = process.argv.slice(2);
 if (command === 'connect') await tryAll(args);
-else if (command === 'worker') await checkWorker(args);
+// check-firewall.sh sets this in a line that it puts before this file.
+else if (command === 'own') {
+  console.log(await tryConnect(globalThis.ownAddress, 443));
+} else if (command === 'worker') await checkWorker(args);
 else if (command === 'api') await checkApi();
 else throw new Error('Unknown command');
 process.exit(0);
