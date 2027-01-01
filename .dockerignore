@@ -16,6 +16,8 @@
 !apps/worker/scripts
 !packages/*/src
 
+!deploy/Caddyfile
+
 # These rules come last, so they win over the ones above.
 **/test
 **/*.test.ts

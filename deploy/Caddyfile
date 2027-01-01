@@ -1,0 +1,55 @@
+# The HTTPS proxy in front of the API. It is built into the image "vitals-caddy",
+# so a change needs a new build, and a mistake fails that build.
+# For another domain, change the addresses below.
+{
+	# The API that can change this configuration is off, for everyone. To change
+	# something, build a new image.
+	admin off
+	persist_config off
+
+	# Only Let's Encrypt, and without an email address. Tests set their own.
+	acme_ca {$ACME_CA:https://acme-v02.api.letsencrypt.org/directory}
+
+	# There is no access log. When the API doesn't answer, Caddy logs an error, and
+	# normally adds the whole request. That has the sign-in code in its address.
+	log {
+		format filter {
+			request delete
+		}
+	}
+
+	servers {
+		# No HTTP/3, because it needs UDP port 443, which stays closed.
+		protocols h1 h2
+		max_header_size 16KB
+		# So that slow callers can't hold connections forever.
+		timeouts {
+			read_header 10s
+			read_body 10s
+			write 60s
+			idle 2m
+		}
+	}
+}
+
+# Caddy would make this redirect by itself, but then port 80 would not get the
+# time limits above.
+http://vitals.finsphere.site {
+	redir https://vitals.finsphere.site{uri} 308
+}
+
+vitals.finsphere.site {
+	# One day, and only for this name. Other names of the domain are not ours.
+	header Strict-Transport-Security max-age=86400
+
+	# Caddy replaces any X-Forwarded-For that a caller sends.
+	reverse_proxy api:3001 {
+		transport http {
+			dial_timeout 5s
+			response_header_timeout 30s
+			# Shorter than the 5 s of Node, so Caddy never uses a connection that the
+			# API is just closing.
+			keepalive 3s
+		}
+	}
+}

@@ -3,6 +3,8 @@
 # another app.
 #   deploy/check-image.sh worker
 #   deploy/check-image.sh api
+#   deploy/check-image.sh caddy
+# The last one also runs Caddy, in a network without a way to the internet.
 set -euo pipefail
 
 app=${1:-}
@@ -16,8 +18,9 @@ case $app in
     needs=(apps/api/src/take-token.lua apps/api/scripts/invite.ts)
     foreign='apps/(worker|web)/.*\.ts|packages/alerts/src|node_modules/bullmq'
     ;;
+  caddy) ;;
   *)
-    echo 'Usage: deploy/check-image.sh worker|api' >&2
+    echo 'Usage: deploy/check-image.sh worker|api|caddy' >&2
     exit 1
     ;;
 esac
@@ -39,9 +42,34 @@ expect_none() {
   fi
 }
 
+check_user() {
+  local uid
+  uid=$(docker run --rm --network none --entrypoint id "$image" -u)
+  if [ "$uid" != 0 ]; then
+    pass "runs as user $uid, not root"
+  else
+    fail 'runs as root'
+  fi
+}
+finish() {
+  echo
+  if [ "$failed" = 1 ]; then
+    echo 'The image check FAILED.'
+    exit 1
+  fi
+  echo 'The image check passed.'
+  exit
+}
+
 # As root, so that no folder is skipped.
 all=$(docker run --rm --network none --user 0 --entrypoint find "$image" \
   / -xdev -not -path '/proc/*' -not -path '/sys/*')
+if [ "$app" = caddy ]; then
+  # shellcheck source=deploy/check-caddy.sh
+  source "$(dirname "$(realpath "$0")")/check-caddy.sh"
+  finish
+fi
+
 # Our own files. Packages from npm may have test folders of their own.
 ours=$(grep '^/app/' <<<"$all" | grep -v '^/app/node_modules/' || true)
 
@@ -75,12 +103,7 @@ names=$(docker image inspect "$image" \
 expect_none 'no setting of ours is built in' \
   "$(grep -E 'DATABASE|REDIS|POSTGRES|TELEGRAM|GITHUB|PASSWORD|TOKEN|SECRET' <<<"$names" || true)"
 
-uid=$(docker run --rm --network none --entrypoint id "$image" -u)
-if [ "$uid" != 0 ]; then
-  pass "runs as user $uid, not root"
-else
-  fail 'runs as root'
-fi
+check_user
 
 # This loads all the code, then stops at the first missing setting.
 output=$(docker run --rm --network none --read-only --cap-drop ALL "$image" 2>&1 || true)
@@ -90,9 +113,4 @@ else
   fail "does not start as expected: $output"
 fi
 
-echo
-if [ "$failed" = 1 ]; then
-  echo 'The image check FAILED.'
-  exit 1
-fi
-echo 'The image check passed.'
+finish
