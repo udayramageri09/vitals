@@ -1,0 +1,117 @@
+# Changes deploy/compose.yml for "npm run test:proxy". The rest stays as in
+# production: the images, the settings, and who is in which network.
+#
+# No network has a way to the internet, so nothing here can reach the real
+# Let's Encrypt or GitHub.
+name: vitals-proxy-test
+
+x-helper:
+  &helper # It has Node. These containers only run files from this folder.
+  image: vitals-proxy-test-api
+  init: true
+  volumes:
+    - ../package.json:/repo/package.json:ro
+    - ./test:/repo/deploy/test:ro
+    - ../apps/api/test:/repo/apps/api/test:ro
+    - ${TEST_DIR:?}:/certs:ro
+x-caller: &caller
+  <<: *helper
+  command: [sleep, infinity]
+
+services:
+  # Other names, so that the images of this machine stay as they are.
+  migrate: { image: vitals-proxy-test-migrate }
+  worker: { image: vitals-proxy-test-worker }
+  api:
+    image: vitals-proxy-test-api
+    environment:
+      # Makes the fake GitHub trusted.
+      NODE_EXTRA_CA_CERTS: /certs/ca.pem
+    volumes:
+      - ${TEST_DIR:?}/ca.pem:/certs/ca.pem:ro
+  caddy:
+    image: vitals-proxy-test-caddy
+    # The callers are in the network "edge", so this machine needs no port.
+    ports: !reset []
+    environment:
+      # It then trusts only this CA, and not the one of the real Let's Encrypt.
+      SSL_CERT_FILE: /certs/ca.pem
+    volumes:
+      - ${TEST_DIR:?}/ca.pem:/certs/ca.pem:ro
+    networks:
+      edge:
+        aliases: [vitals.finsphere.site]
+
+  # A small copy of Let's Encrypt, made by Let's Encrypt for tests.
+  pebble:
+    image: ghcr.io/letsencrypt/pebble:2.10.3
+    command: [-config, /certs/pebble.json]
+    environment:
+      # By default it waits some seconds before it checks a name.
+      PEBBLE_VA_NOSLEEP: 1
+      # And it refuses 5% of all requests, to test clients.
+      PEBBLE_WFE_NONCEREJECT: 0
+    volumes:
+      - ${TEST_DIR:?}:/certs:ro
+    networks: [edge]
+
+  # GitHub, a site to monitor, and a trap for requests to Let's Encrypt.
+  internet:
+    <<: *helper
+    command: [node, /repo/deploy/test/fake-internet.ts]
+    networks:
+      out: &names
+        aliases:
+          - github.com
+          - api.github.com
+          - site.test
+          - acme-v02.api.letsencrypt.org
+          - acme-staging-v02.api.letsencrypt.org
+      edge: *names
+
+  # The API counts the first 64 bits of an IPv6 address, so each one has its own.
+  browser:
+    <<: *caller
+    networks:
+      edge: { ipv4_address: 203.0.113.30, ipv6_address: '2001:db8:77:3::30' }
+  caller-a:
+    <<: *caller
+    networks:
+      edge: { ipv4_address: 203.0.113.10, ipv6_address: '2001:db8:77:1::10' }
+  caller-b:
+    <<: *caller
+    networks:
+      edge: { ipv4_address: 203.0.113.20, ipv6_address: '2001:db8:77:2::20' }
+
+  # Caddy without the log filter, to show that the search finds something.
+  unfiltered:
+    image: vitals-proxy-test-caddy
+    profiles: [unfiltered]
+    volumes:
+      - ${TEST_DIR:?}/unfiltered.caddy:/etc/caddy/Caddyfile:ro
+    networks: [edge]
+
+networks:
+  data: !override
+    internal: true
+  # The guard of the worker refuses private addresses, so this range is not one.
+  out: !override
+    internal: true
+    ipam:
+      config: [subnet: 11.77.0.0/24]
+  edge: !override
+    internal: true
+    enable_ipv6: true
+    ipam:
+      config:
+        # Two ranges that exist only for examples.
+        - subnet: 203.0.113.0/24
+          ip_range: 203.0.113.128/25
+        - subnet: 2001:db8:77::/48
+          ip_range: 2001:db8:77:ffff::/64
+  proxy: !override
+    internal: true
+    ipam:
+      config:
+        - subnet: 10.213.77.0/28
+          ip_range: 10.213.77.8/29

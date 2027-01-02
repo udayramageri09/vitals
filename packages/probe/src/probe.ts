@@ -102,7 +102,7 @@ async function followRedirects(
 async function runHop(
   type: TargetType,
   target: ParsedTarget,
-  { signal, endsAt, dnsServers, ca, allowLoopback }: HopOptions,
+  { signal, endsAt, dnsServers, ca, allowLoopback, alsoBlocked }: HopOptions,
 ): Promise<Hop> {
   const hop = emptyHop(null);
   const { host, port, secure } = target;
@@ -115,7 +115,10 @@ async function runHop(
 
   // Before anything else, so that it also covers dns targets. The name is never
   // looked up again: only the IPs checked here are connected to.
-  const addresses = checkAddresses(dns.addresses, allowLoopback);
+  const addresses = checkAddresses(dns.addresses, {
+    allowLoopback,
+    alsoBlocked,
+  });
   if (!addresses) return { ...hop, failureReason: 'blocked_address' };
   if (port === null) return hop;
 

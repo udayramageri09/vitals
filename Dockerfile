@@ -1,8 +1,10 @@
-# Three images: "migrate" applies the migrations and ends. "worker" and "api"
-# keep running, and each has only the packages that it needs.
+# Four images: "migrate" applies the migrations and ends. "worker" and "api"
+# keep running, and each has only the packages that it needs. "caddy" is the
+# HTTPS proxy.
 #   docker build --target migrate -t vitals-migrate .
 #   docker build --target worker -t vitals-worker .
 #   docker build --target api -t vitals-api .
+#   docker build --target caddy -t vitals-caddy .
 # .dockerignore decides which files can be copied at all.
 
 # The same version as .nvmrc.
@@ -63,3 +65,15 @@ COPY apps/api/scripts apps/api/scripts
 COPY apps/api/src apps/api/src
 USER node
 CMD ["node", "apps/api/src/index.ts"]
+
+
+FROM caddy:2.11.9-alpine AS caddy
+# The number of the user must stay the same, because it owns the certificates in
+# the volume. A new volume gets the owner and the mode of this folder.
+RUN adduser -D -H -u 1000 caddy \
+  && chown caddy:caddy /data/caddy \
+  && chmod 700 /data/caddy
+COPY deploy/Caddyfile /etc/caddy/Caddyfile
+USER caddy
+# A mistake in the Caddyfile stops the build here, not Caddy on the server.
+RUN --network=none caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile

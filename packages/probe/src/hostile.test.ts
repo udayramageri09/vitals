@@ -1,6 +1,6 @@
 import { once } from 'node:events';
 import type { RequestListener } from 'node:http';
-import { BlockList, createServer } from 'node:net';
+import { BlockList, createServer, type AddressInfo } from 'node:net';
 import { afterAll, afterEach, beforeAll, expect, test } from 'vitest';
 import { startDnsServer, type Zone } from '../test/dns-server.ts';
 import { startHttpServer } from '../test/http-server.ts';
@@ -34,6 +34,7 @@ const zone: Zone = {
     A: ['127.0.0.1', '127.0.0.3', '127.0.0.4', '127.0.0.2'],
   },
   'internal.test': { A: ['127.0.0.2'] },
+  'mapped-internal.test': { AAAA: ['::ffff:7f00:2'] },
 };
 let dns: Awaited<ReturnType<typeof startDnsServer>>;
 beforeAll(async () => {
@@ -80,12 +81,13 @@ async function startSite(handler: RequestListener) {
 
 /** Something internal on 127.0.0.2. Counts connections, even without a request. */
 async function startInternal(port: number) {
-  const internal = { connections: 0 };
+  const internal = { connections: 0, port };
   const server = createServer((socket) => {
     internal.connections++;
     socket.destroy();
   }).listen(port, '127.0.0.2');
   await once(server, 'listening');
+  internal.port = (server.address() as AddressInfo).port;
   closers.push(() => server.close());
   return internal;
 }
@@ -291,3 +293,77 @@ test('DNS rebinding: a redirect to the same name is checked again', async () => 
   expect(sockets).toHaveLength(1);
   expect(internal.connections).toBe(0);
 });
+
+// From here on, 127.0.0.2 plays the public address of our own server. It is
+// allowed like the others, so only alsoBlocked can stop it.
+const allowAll = new BlockList();
+allowAll.addSubnet('127.0.0.0', 8);
+const runOnServer = (
+  target: string,
+  type: TargetType = 'http',
+  alsoBlocked = ['127.0.0.2'],
+) =>
+  probe(
+    { type, target, timeoutMs: 2000 },
+    { dnsServers: [dns.address], allowLoopback: allowAll, alsoBlocked },
+  );
+
+test.each(['127.0.0.2', '127.2', 'internal.test', 'private-last.test'])(
+  'our own server is blocked for every type, as %s',
+  async (host) => {
+    const internal = await startInternal(0);
+
+    for (const [type, target] of [
+      ['http', `http://${host}:${internal.port}/`],
+      ['http', `https://${host}:${internal.port}/`],
+      ['tls', `${host}:${internal.port}`],
+      ['tcp', `${host}:${internal.port}`],
+      ['dns', host],
+    ] as const) {
+      expect(await runOnServer(target, type)).toMatchObject(blocked);
+    }
+    expect(sockets).toHaveLength(0);
+    expect(internal.connections).toBe(0);
+    // Without the option it can be reached, so the option is what blocks it.
+    const tcp = `${host}:${internal.port}`;
+    if (host !== 'private-last.test') {
+      expect(await runOnServer(tcp, 'tcp', [])).toMatchObject({ ok: true });
+    }
+  },
+);
+
+test.each([
+  '[::ffff:127.0.0.2]',
+  '[::ffff:7f00:2]',
+  '[0:0:0:0:0:FFFF:7F00:0002]',
+  'mapped-internal.test',
+])('our own IPv4 address, written as IPv6 in %s, is blocked', async (host) => {
+  const internal = await startInternal(0);
+
+  for (const [type, target] of [
+    ['http', `http://${host}:${internal.port}/`],
+    ['tls', `${host}:${internal.port}`],
+    ['tcp', `${host}:${internal.port}`],
+    ['dns', host],
+  ] as const) {
+    expect(await runOnServer(target, type)).toMatchObject(blocked);
+  }
+  expect(sockets).toHaveLength(0);
+  expect(internal.connections).toBe(0);
+});
+
+test.each(['127.0.0.2', 'internal.test', '[::ffff:127.0.0.2]'])(
+  'a redirect to our own server, as %s, is blocked',
+  async (host) => {
+    const site = await startSite((request, response) =>
+      redirectTo(`http://${host}:${site.port}/`)(request, response),
+    );
+    const internal = await startInternal(site.port);
+
+    expect(await runOnServer(`http://127.0.0.1:${site.port}/`)).toMatchObject(
+      blocked,
+    );
+    expect(site.paths).toEqual(['/']);
+    expect(internal.connections).toBe(0);
+  },
+);

@@ -15,6 +15,7 @@ test('reads both URLs, and has defaults for the rest', () => {
     checkConcurrency: 50,
     logChecks: false,
     onlineUrls: DEFAULT_ONLINE_URLS,
+    ownAddresses: [],
     telegram: null,
   });
 });
@@ -74,6 +75,28 @@ test.each(['a.test', 'ftp://a.test/', 'https://a.test/,'])(
     );
   },
 );
+
+test('OWN_ADDRESSES can have several IPs', () => {
+  const OWN_ADDRESSES = '8.8.8.8, 2606:4700:4700::1111';
+  expect(readConfig({ ...good, OWN_ADDRESSES }).ownAddresses).toEqual([
+    '8.8.8.8',
+    '2606:4700:4700::1111',
+  ]);
+});
+
+test.each([
+  'hunter2',
+  '8.8.8',
+  '8.8.8.0/24',
+  '8.8.8.8,',
+  '8.8.8.8 hunter2',
+  'https://8.8.8.8',
+  '[2606:4700:4700::1111]',
+  'fe80::1%eth0',
+])('rejects OWN_ADDRESSES %s without showing it', (value) => {
+  const read = () => readConfig({ ...good, OWN_ADDRESSES: value });
+  expect(read).toThrow(/^OWN_ADDRESSES must be IPs, separated by commas\.$/);
+});
 
 const withToken = { ...good, TELEGRAM_BOT_TOKEN: FAKE_TOKEN };
 

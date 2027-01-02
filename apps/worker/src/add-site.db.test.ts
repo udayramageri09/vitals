@@ -312,13 +312,18 @@ test('never prints a chat ID', async () => {
 
 // From here on, the real script, with the real guard.
 
-async function runScript(args: string[], database = databaseUrl) {
+async function runScript(
+  args: string[],
+  database = databaseUrl,
+  settings: Record<string, string> = {},
+) {
   const script = new URL('../scripts/add-site.ts', import.meta.url);
   const child = spawn(process.execPath, [fileURLToPath(script), ...args], {
     env: workerEnv({
       DATABASE_URL: database,
       REDIS_URL: 'redis://127.0.0.1:1',
       ONLINE_CHECK_URLS: 'http://127.0.0.1:1/',
+      ...settings,
     }),
   });
   let output = '';
@@ -335,6 +340,33 @@ test('the script refuses a private address, although it answers', async () => {
   expect(output).toContain('Failed: The check of 127.0.0.1 failed: the site');
   expect(output).toContain('not public');
   expect(server.paths).toEqual([]);
+  await expectNothingSaved();
+}, 20_000);
+
+test('the script refuses the public address of its own server', async () => {
+  // Public for the guard, but nobody has it, so nothing real is contacted.
+  const { exitCode, output } = await runScript(
+    ['42', 'friend', 'http://[2000::1]/', 'x'],
+    databaseUrl,
+    { OWN_ADDRESSES: '2000::1' },
+  );
+
+  expect(exitCode).toBe(1);
+  expect(output).toContain('not public');
+  await expectNothingSaved();
+}, 20_000);
+
+test('the script stops at a wrong OWN_ADDRESSES, without a check', async () => {
+  const { exitCode, output } = await runScript(
+    ['42', 'friend', siteUrl, 'x'],
+    databaseUrl,
+    { OWN_ADDRESSES: '8.8.8.8 hunter2' },
+  );
+
+  expect(exitCode).toBe(1);
+  expect(output).toBe(
+    'Failed: OWN_ADDRESSES must be IPs, separated by commas.\n',
+  );
   await expectNothingSaved();
 }, 20_000);
 

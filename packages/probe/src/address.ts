@@ -1,4 +1,5 @@
 import { BlockList, isIP, isIPv4 } from 'node:net';
+import type { ProbeOptions } from './types.ts';
 
 declare const checked: unique symbol;
 // An IP that has passed checkAddresses(). connectTcp() takes nothing else.
@@ -57,14 +58,20 @@ export function isLocalhostName(host: string): boolean {
 }
 
 // Checks every address, also those that would never be tried. Returns null if
-// even one of them is not public: then none may be used.
+// even one of them is not public, or is in alsoBlocked: then none may be used.
 export function checkAddresses(
   addresses: string[],
-  // For tests only. Has no effect on an address that isn't loopback.
-  allowLoopback?: BlockList,
+  {
+    allowLoopback,
+    alsoBlocked = [],
+  }: Pick<ProbeOptions, 'allowLoopback' | 'alsoBlocked'> = {},
 ): CheckedAddress[] | null {
+  // Compares the address and not its text: IPv6 can be written in many ways.
+  const extra = new BlockList();
+  for (const ip of alsoBlocked) extra.addAddress(ip, familyOf(ip));
   const isAllowed = (ip: string) =>
-    isPublicAddress(ip) || (isLoopback(ip) && isIn(allowLoopback, ip));
+    !isIn(extra, ip) &&
+    (isPublicAddress(ip) || (isLoopback(ip) && isIn(allowLoopback, ip)));
   return addresses.every(isAllowed) ? (addresses as CheckedAddress[]) : null;
 }
 
@@ -73,7 +80,11 @@ function isLoopback(ip: string): boolean {
 }
 
 function isIn(list: BlockList | undefined, ip: string): boolean {
-  return list?.check(ip, isIPv4(ip) ? 'ipv4' : 'ipv6') ?? false;
+  return list?.check(ip, familyOf(ip)) ?? false;
+}
+
+function familyOf(ip: string): 'ipv4' | 'ipv6' {
+  return isIPv4(ip) ? 'ipv4' : 'ipv6';
 }
 
 function listOf(

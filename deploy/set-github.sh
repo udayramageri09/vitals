@@ -54,20 +54,9 @@ echo 'Press Ctrl+C to stop without a change.'
 ask client_id 'Client ID' $id_length 'A-Za-z0-9.' 'client secret' $secret_length
 ask client_secret 'Client secret' $secret_length 'A-Za-z0-9_' 'client ID' $id_length
 
-# A new file that then takes the place of the old one, so .env is never half
-# written. Only read and printf see its values.
-new_file=$(mktemp "$env_file.XXXXXX")
 trap 'rm -f "$new_file"' EXIT
-while IFS= read -r line || [ -n "$line" ]; do
-  case $line in
-    GITHUB_CLIENT_ID=* | GITHUB_CLIENT_SECRET=*) ;;
-    *) printf '%s\n' "$line" ;;
-  esac
-done <"$env_file" >"$new_file"
-printf 'GITHUB_CLIENT_ID=%s\nGITHUB_CLIENT_SECRET=%s\n' \
-  "$client_id" "$client_secret" >>"$new_file"
-sync "$new_file"
-mv "$new_file" "$env_file"
+replace_in_env "$env_file" \
+  "GITHUB_CLIENT_ID=$client_id" "GITHUB_CLIENT_SECRET=$client_secret"
 echo "Saved both in $env_file."
 
 if [ -n "$folder" ]; then exit; fi

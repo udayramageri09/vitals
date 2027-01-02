@@ -1,5 +1,5 @@
 import { createDb, maintainPartitions } from '@vitals/db';
-import type { ProbeInput, ProbeResult } from '@vitals/probe';
+import type { ProbeInput, ProbeOptions, ProbeResult } from '@vitals/probe';
 import { Redis } from 'ioredis';
 import { startAlertSender } from './alert-sender.ts';
 import { createCheckParts, startCheckWorker } from './check-worker.ts';
@@ -24,17 +24,29 @@ const QUERY_TIMEOUT_MS = 5000;
 
 export interface WorkerOptions {
   /** Makes every check, also those of the online test. */
-  probe: (input: ProbeInput) => Promise<ProbeResult>;
+  probe: (
+    input: ProbeInput,
+    options: Pick<ProbeOptions, 'alsoBlocked'>,
+  ) => Promise<ProbeResult>;
 }
 
 /** Runs the whole worker process, with the settings in process.env. */
-export function runWorker({ probe }: WorkerOptions): void {
+export function runWorker(options: WorkerOptions): void {
   let config: Config;
   try {
     config = readConfig(process.env);
   } catch (error) {
     console.error(describeError(error));
     process.exit(1);
+  }
+
+  const probe = (input: ProbeInput) =>
+    options.probe(input, { alsoBlocked: config.ownAddresses });
+  if (config.ownAddresses.length === 0) {
+    console.log(
+      'OWN_ADDRESSES is not set, so checks can reach the public address of ' +
+        'this server.',
+    );
   }
 
   allowSlowConnections();

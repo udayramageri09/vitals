@@ -37,6 +37,7 @@
     "typecheck": "tsc && npm run typecheck --workspaces",
     "test": "vitest run",
     "test:unit": "vitest run --project unit",
+    "test:proxy": "vitest run --config deploy/test/vitest.config.ts",
     "api": "npm run start --workspace @vitals/api",
     "invite": "npm run invite --workspace @vitals/api --"
   }

@@ -38,10 +38,38 @@ test('the production images use the Node version in .nvmrc', () => {
   expect(versions).toEqual([readRepoFile('.nvmrc').trim()]);
 });
 
-test('production publishes no ports', () => {
-  const compose = readRepoFile('deploy/compose.yml');
+/** The Caddy version of a Dockerfile. It fails unless that is an exact one. */
+function caddyVersion(dockerfile: string): string {
+  const images = [...dockerfile.matchAll(/^FROM caddy\S*/gm)].map(String);
+  const version = /^FROM caddy:(\d+\.\d+\.\d+)-alpine$/.exec(
+    images[0] ?? '',
+  )?.[1];
+  if (!version || images.length > 1) {
+    throw new Error(`Expected one exact Caddy version: ${images.join(', ')}`);
+  }
+  return version;
+}
 
-  expect(compose).not.toMatch(/^\s*['"]?(ports|network_mode)['"]?\s*:/m);
+test('the Caddy image has an exact version', () => {
+  // Change it here too, after deploy/check-image.sh caddy has passed.
+  expect(caddyVersion(readRepoFile('Dockerfile'))).toBe('2.11.9');
+});
+
+test.each([
+  ['no Caddy', 'FROM node:26.15.1-slim AS base\n'],
+  ['no version', 'FROM caddy AS caddy\n'],
+  ['only "alpine"', 'FROM caddy:alpine AS caddy\n'],
+  ['only a main version', 'FROM caddy:2-alpine AS caddy\n'],
+  ['no last number', 'FROM caddy:2.11-alpine AS caddy\n'],
+  ['a test version', 'FROM caddy:2.11.9-beta.1-alpine AS caddy\n'],
+  [
+    'two versions',
+    'FROM caddy:2.11.9-alpine AS a\nFROM caddy:2.11.8-alpine AS b\n',
+  ],
+])('the Caddy check fails on %s', (_case, dockerfile) => {
+  expect(() => caddyVersion(dockerfile)).toThrow(
+    'Expected one exact Caddy version',
+  );
 });
 
 test('production has one image for each app that runs', () => {
@@ -52,7 +80,7 @@ test('production has one image for each app that runs', () => {
     .filter((name) => name !== 'base');
   const compose = readRepoFile('deploy/compose.yml');
 
-  expect(targets).toEqual(['migrate', 'worker', 'api']);
+  expect(targets).toEqual(['migrate', 'worker', 'api', 'caddy']);
   for (const target of targets) {
     expect(compose).toMatch(
       new RegExp(

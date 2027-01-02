@@ -51,7 +51,6 @@ beforeAll(async () => {
 
 beforeEach(async () => {
   siteHangs = false;
-  server.paths.length = 0;
   await queue.waitUntilReady();
   await resetRedis(redis);
   await resetDatabase(db);
@@ -69,10 +68,13 @@ beforeEach(async () => {
       intervalSeconds: 30,
     })),
   });
+  // Last, so a late request of the test before doesn't count.
+  server.paths.length = 0;
 });
 
-afterEach(() => {
-  for (const worker of workers.splice(0)) worker.kill('SIGKILL');
+afterEach(async () => {
+  // Until it is gone, a worker could still check the sites of the next test.
+  await Promise.all(workers.splice(0).map(killAndWait));
   for (const site of ownSites.splice(0)) site.close();
 });
 
@@ -99,6 +101,13 @@ async function useOwnSites(): Promise<void> {
   }
 }
 
+async function killAndWait(worker: ChildProcess): Promise<void> {
+  if (worker.exitCode !== null || worker.signalCode !== null) return;
+  const exited = once(worker, 'exit');
+  worker.kill('SIGKILL');
+  await exited;
+}
+
 /** What npm start runs. */
 const REAL_WORKER = new URL('index.ts', import.meta.url);
 /** The same, but for sites on this machine. */
@@ -115,6 +124,7 @@ function startWorker(
     TELEGRAM_BOT_TOKEN?: string;
     TELEGRAM_API_URL?: string;
     NODE_OPTIONS?: string;
+    OWN_ADDRESSES?: string;
   },
   program = LOCAL_WORKER,
 ) {
@@ -264,6 +274,30 @@ test('exits with an error if a setting is missing', async () => {
   await vi.waitFor(() => expect(worker.output()).toContain('DATABASE_URL'));
 }, 15_000);
 
+test.each(['hunter2', '8.8.8.8 hunter2', '8.8.8.0/24', '8.8.8.8,', ' '])(
+  'a wrong OWN_ADDRESSES (%j) stops the worker at its start',
+  async (value) => {
+    const worker = startWorker(
+      {
+        DATABASE_URL: postgresUrl,
+        REDIS_URL: redisUrl,
+        OWN_ADDRESSES: value,
+      },
+      REAL_WORKER,
+    );
+
+    expect(await worker.exitCode()).toBe(1);
+    // This one line, without the value, and it never says that it started.
+    await vi.waitFor(() =>
+      expect(worker.output()).toBe(
+        'OWN_ADDRESSES must be IPs, separated by commas.\n',
+      ),
+    );
+    expect(await queue.getWaitingCount()).toBe(0);
+  },
+  15_000,
+);
+
 test.each([
   'postgresql://user:hunter2@db.example.com/vitals',
   'postgresql://user:hunter2@127.0.0.1/vitals?host=db.example.com',
@@ -363,6 +397,114 @@ test('the local worker still blocks private and metadata addresses', async () =>
   expect(await db.incident.count()).toBe(0);
   expect(await db.checkResult.count({ where: { isRecheck: true } })).toBe(0);
 }, 30_000);
+
+test('no check reaches an address in OWN_ADDRESSES', async () => {
+  // Its sites are on 127.0.2.x, and one of them plays our own server.
+  await useOwnSites();
+  const own = await startHttpServer(answer, undefined, '127.0.3.1');
+  ownSites.push(own);
+  await db.monitor.updateMany({
+    where: { id: { gt: 15 } },
+    data: { target: `http://127.0.3.1:${own.port}/` },
+  });
+  const worker = startWorker({
+    DATABASE_URL: postgresUrl,
+    REDIS_URL: redisUrl,
+    OWN_ADDRESSES: '127.0.3.1',
+  });
+
+  await vi.waitFor(
+    async () => {
+      const results = await db.checkResult.findMany();
+      expect(results.some(({ monitorId }) => monitorId > 15)).toBe(true);
+      expect(results.some(({ monitorId }) => monitorId <= 15)).toBe(true);
+    },
+    { timeout: 35_000, interval: 200 },
+  );
+  expect(await worker.stop('SIGTERM')).toMatchObject({ code: 0 });
+
+  for (const { monitorId, failureReason } of await db.checkResult.findMany()) {
+    expect(failureReason).toBe(monitorId > 15 ? 'blocked_address' : null);
+  }
+  expect(own.paths).toEqual([]);
+  expect(worker.output()).not.toContain('OWN_ADDRESSES is not set');
+  expect(worker.output()).not.toContain('127.0.3.1');
+}, 50_000);
+
+/** Every row of every table, as text. */
+async function everythingSaved(): Promise<string> {
+  const tables = await db.$queryRaw<{ name: string }[]>`
+    SELECT table_name AS name FROM information_schema.tables
+    WHERE table_schema = 'public'`;
+  const rows = await Promise.all(
+    tables.map(({ name }) =>
+      db.$queryRawUnsafe(`SELECT t::text AS row FROM "${name}" t`),
+    ),
+  );
+  return JSON.stringify(rows);
+}
+
+test('an outage because of OWN_ADDRESSES shows the address nowhere', async () => {
+  const OWN = '127.0.3.1';
+  const telegram = await startFakeTelegram();
+  const channel = redis.duplicate();
+  const published: string[] = [];
+  channel.on('message', (_channel, text) => published.push(text));
+  try {
+    await channel.subscribe('vitals:results');
+    const own = await startHttpServer(answer, undefined, OWN);
+    // A site that worked, and now redirects to our own server.
+    const site = await startHttpServer((_request, response) => {
+      const location = `http://${OWN}:${own.port}/`;
+      response.writeHead(302, { location }).end();
+    });
+    ownSites.push(own, site);
+    await db.user.updateMany({ data: { telegramChatId: '42' } });
+    await db.monitor.updateMany({
+      data: { target: `http://127.0.0.1:${site.port}/` },
+    });
+    const lastScheduledAt = new Date(Date.now() - 30_000);
+    await db.monitorState.createMany({
+      data: (await db.monitor.findMany()).map(({ id }) => ({
+        monitorId: id,
+        status: 'up' as const,
+        wasUp: true,
+        lastScheduledAt,
+      })),
+    });
+    const worker = startWorker({
+      DATABASE_URL: postgresUrl,
+      REDIS_URL: redisUrl,
+      LOG_CHECKS: '1',
+      TELEGRAM_BOT_TOKEN: FAKE_TOKEN,
+      TELEGRAM_API_URL: telegram.apiUrl,
+      OWN_ADDRESSES: OWN,
+    });
+    await vi.waitFor(() => expect(telegram.requests).not.toHaveLength(0), {
+      timeout: 25_000,
+    });
+    expect(await worker.stop('SIGTERM')).toMatchObject({ code: 0 });
+
+    // It really was blocked, saved, published and reported.
+    const saved = await everythingSaved();
+    const sent = JSON.stringify(telegram.requests);
+    expect(site.paths.length).toBeGreaterThan(1);
+    expect(own.paths).toEqual([]);
+    expect(saved).toContain('blocked_address');
+    expect(published.join()).toContain('blocked_address');
+    expect(sent).toContain('an address that is not public');
+    expect(worker.output()).toMatch(/^Probe /m);
+
+    // The address that the user typed is there, so the search can find one.
+    for (const text of [saved, sent]) expect(text).toContain('127.0.0.1');
+    for (const text of [saved, sent, published.join(), worker.output()]) {
+      expect(text).not.toContain(OWN);
+    }
+  } finally {
+    channel.disconnect();
+    telegram.close();
+  }
+}, 50_000);
 
 test('with CHECK_CONCURRENCY=0 it only queues jobs', async () => {
   const worker = startWorker(
@@ -904,6 +1046,7 @@ test('without a bot token it says that alerts are off', async () => {
   await waitForResults();
 
   expect(worker.output()).toContain('so alerts are off.');
+  expect(worker.output()).toContain('OWN_ADDRESSES is not set');
   expect(await db.notification.findMany()).toMatchObject([{ attempts: 0 }]);
   expect(await worker.stop('SIGTERM')).toMatchObject({ code: 0 });
 }, 20_000);
