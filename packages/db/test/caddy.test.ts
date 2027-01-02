@@ -27,6 +27,14 @@ test.each([
     'acme_ca',
     ['acme_ca {$ACME_CA:https://acme-v02.api.letsencrypt.org/directory}'],
   ],
+  // "write" would cut every SSE stream after that time.
+  ['no time limit for a whole answer', 'write', []],
+  ['a limit for callers who stop reading', 'write_idle', ['write_idle 30s']],
+  [
+    'port 80 sends everyone to our own name',
+    'redir',
+    ['redir /* https://vitals.finsphere.site{uri} 308'],
+  ],
   // An access log, and certificates from or for anyone else.
   ['one log, which is not an access log', 'log', ['log {']],
   ['no other source of certificates', 'tls', []],

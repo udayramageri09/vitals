@@ -7,6 +7,9 @@
 	admin off
 	persist_config off
 
+	# Open streams would otherwise hold up each stop, until Docker kills Caddy.
+	grace_period 5s
+
 	# Only Let's Encrypt, and without an email address. Tests set their own.
 	acme_ca {$ACME_CA:https://acme-v02.api.letsencrypt.org/directory}
 
@@ -22,20 +25,23 @@
 		# No HTTP/3, because it needs UDP port 443, which stays closed.
 		protocols h1 h2
 		max_header_size 16KB
-		# So that slow callers can't hold connections forever.
+		# So that slow callers can't hold connections forever. "write_idle" starts
+		# again with each write. "write" would also end a stream that works well.
 		timeouts {
 			read_header 10s
 			read_body 10s
-			write 60s
+			write_idle 30s
 			idle 2m
 		}
 	}
 }
 
-# Caddy would make this redirect by itself, but then port 80 would not get the
-# time limits above.
-http://vitals.finsphere.site {
-	redir https://vitals.finsphere.site{uri} 308
+# Every name on port 80 goes to our own one. Caddy would make a redirect by itself,
+# but to any name that the caller sends, and without the time limits above.
+http:// {
+	redir /* https://vitals.finsphere.site{uri} 308
+	# Strange requests without a path, which would change the name.
+	respond 400
 }
 
 vitals.finsphere.site {

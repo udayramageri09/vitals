@@ -49,6 +49,7 @@ docker network create --internal "$name" >/dev/null
 run_caddy() {
   docker run --detach --name "$1" --network "$name" --network-alias "$1" \
     --read-only --cap-drop ALL --security-opt no-new-privileges \
+    --sysctl net.ipv4.ip_unprivileged_port_start=80 \
     --volume /data --env CADDY_ADMIN=0.0.0.0:2019 \
     --volume "$2:/etc/caddy/Caddyfile:ro" "$image" >/dev/null
 }
@@ -94,6 +95,10 @@ expect 'asks browsers to use HTTPS, for this name only' \
 expect 'sends HTTP on to HTTPS' \
   "$(request "$name" http '/a?b=c' --output /dev/null --write-out '%{http_code} %{redirect_url}')" \
   "308 https://$site/a?b=c"
+expect 'never sends callers to another name' \
+  "$(other curl --silent --max-time 5 --header 'Host: other.example' \
+    --output /dev/null --write-out '%{redirect_url}' "http://$name/a?b=c")" \
+  "https://$site/a?b=c"
 # A caller who never ends the headers. The limit is 10 s. Without an own redirect
 # in the Caddyfile, port 80 would have none.
 docker exec --detach "$name-other" \
