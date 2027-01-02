@@ -207,10 +207,12 @@ test('the firewall in git has no address, and drops what is in the set', () => {
   // Before the private ranges, because that drop would hide its counter.
   const lines = rules.split('\n').map((line) => line.trim());
   const own = lines.indexOf(
-    'iifname "vitals-out" ip daddr @own4 counter name own_address drop',
+    'iifname { "vitals-out", "vitals-edge" } ip daddr @own4 counter name own_address drop',
   );
   expect(own).toBeGreaterThan(0);
-  expect(lines[own + 1]).toBe('iifname "vitals-out" ip daddr @blocked4 drop');
+  expect(lines[own + 1]).toBe(
+    'iifname { "vitals-out", "vitals-edge" } ip daddr @blocked4 drop',
+  );
 });
 
 test('at boot, only the rules without the address can stop Docker', () => {

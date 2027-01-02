@@ -72,12 +72,6 @@ test.each([
   );
 });
 
-test('production publishes no ports', () => {
-  const compose = readRepoFile('deploy/compose.yml');
-
-  expect(compose).not.toMatch(/^\s*['"]?(ports|network_mode)['"]?\s*:/m);
-});
-
 test('production has one image for each app that runs', () => {
   const targets = [
     ...readRepoFile('Dockerfile').matchAll(/^FROM \S+ AS (\S+)/gm),
@@ -87,8 +81,7 @@ test('production has one image for each app that runs', () => {
   const compose = readRepoFile('deploy/compose.yml');
 
   expect(targets).toEqual(['migrate', 'worker', 'api', 'caddy']);
-  // Nothing runs the image "caddy" yet.
-  for (const target of targets.filter((name) => name !== 'caddy')) {
+  for (const target of targets) {
     expect(compose).toMatch(
       new RegExp(
         `image: vitals-${target}\n\\s+build:\n.*\n\\s+target: ${target}\n`,

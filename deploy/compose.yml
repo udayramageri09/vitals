@@ -1,6 +1,6 @@
-# Production: the worker, the API, Postgres and Redis on one server.
+# Production: Caddy, the API, the worker, Postgres and Redis on one server.
 #
-# No service has "ports", so nothing here can be reached from outside.
+# Only Caddy has "ports", so nothing else here can be reached from outside.
 # "docker compose up" never changes the tables: "migrate" is in its own
 # profile, so it runs only when it is named.
 name: vitals-prod
@@ -100,7 +100,7 @@ services:
       postgres: { condition: service_healthy }
       redis: { condition: service_healthy }
 
-  # Only this server can reach it. A proxy with HTTPS comes later.
+  # From outside, only Caddy can reach it.
   api:
     <<: *defaults
     image: vitals-api
@@ -115,10 +115,13 @@ services:
       # deploy/set-github.sh sets those two.
       GITHUB_CLIENT_ID: ${GITHUB_CLIENT_ID:-}
       GITHUB_CLIENT_SECRET: ${GITHUB_CLIENT_SECRET:-}
-      PUBLIC_URL: ${PUBLIC_URL:-}
+      # Must be the address in deploy/Caddyfile. A test compares them.
+      PUBLIC_URL: ${PUBLIC_URL:-https://vitals.finsphere.site}
+      # Only Caddy may say which address a caller has.
+      TRUSTED_PROXY: 10.213.77.2
       SIGN_UPS: ${SIGN_UPS:-closed}
     # "out" is for GitHub.
-    networks: [data, out]
+    networks: [data, out, proxy]
     dns: *dns
     init: true
     read_only: true
@@ -141,8 +144,40 @@ services:
       start_period: 30s
       start_interval: 2s
 
-# The firewall finds the traffic of the worker and the API by these bridge
-# names. Linux allows at most 15 characters.
+  # The only way in from outside. It is not in "data", so it can't reach Postgres
+  # and Redis.
+  caddy:
+    <<: *defaults
+    image: vitals-caddy
+    build:
+      <<: *build
+      target: caddy
+    environment:
+      # Only for tests. Without it in .env, it isn't set, and deploy/Caddyfile
+      # uses Let's Encrypt.
+      ACME_CA:
+    # Only TCP. HTTP/3 would need UDP.
+    ports: ['80:80', '443:443']
+    networks:
+      edge:
+      proxy:
+        # The API trusts this one address.
+        ipv4_address: 10.213.77.2
+    dns: *dns
+    volumes:
+      # The certificates and their keys. Let's Encrypt gives only a few new ones
+      # per week, so never delete this.
+      - caddy-data:/data
+    read_only: true
+    cap_drop: [ALL]
+    sysctls:
+      # A normal user may open ports from 80 on, so Caddy needs no extra right.
+      net.ipv4.ip_unprivileged_port_start: 80
+    # Caddy itself takes up to 5 s to stop.
+    stop_grace_period: 15s
+
+# The firewall finds the traffic of our containers by these bridge names. Linux
+# allows at most 15 characters.
 networks:
   # Has no way to the internet.
   data:
@@ -154,7 +189,25 @@ networks:
     enable_ipv6: true
     driver_opts:
       com.docker.network.bridge.name: vitals-out
+  # Only Caddy is in it: callers come in here, and it asks Let's Encrypt. With
+  # IPv6, or Docker would hide the address of IPv6 callers.
+  edge:
+    enable_ipv6: true
+    driver_opts:
+      com.docker.network.bridge.name: vitals-edge
+  # Only Caddy and the API are in it. Has no way to the internet.
+  proxy:
+    internal: true
+    driver_opts:
+      com.docker.network.bridge.name: vitals-proxy
+    ipam:
+      config:
+        # update.sh checks that the server has no other network here. The API gets
+        # an address from ip_range, so it can't take the one of Caddy.
+        - subnet: 10.213.77.0/28
+          ip_range: 10.213.77.8/29
 
 volumes:
   postgres-data:
   redis-data:
+  caddy-data:

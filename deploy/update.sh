@@ -78,6 +78,7 @@ after_pull() {
       stop "OWN_ADDRESSES in deploy/.env $problem. Run sudo deploy/set-public-ip.sh"
     fi
   fi
+  check_proxy_range
   next 'build'
   # An image without a name is deleted when the build takes its name away, so
   # the last version that worked has its own name, "works".

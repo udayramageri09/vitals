@@ -1,10 +1,10 @@
-# The firewall for the worker and the API. For the worker it is a second layer
-# behind the guard in packages/probe. deploy/install-firewall.sh installs it.
+# The firewall for the worker, the API and Caddy. For the worker it is a second
+# layer behind the guard in packages/probe. deploy/install-firewall.sh installs it.
 #
 # It touches only its own table. Never add "flush ruleset" here: that would
 # also delete Docker's rules. A drop in this table is final, whatever Docker's
 # rules allow. The rest of the server, such as SSH, is not affected, because
-# every rule matches one of our two bridges.
+# every rule matches one of our bridges.
 #
 # iifname compares the name for each packet, so the bridges don't have to exist
 # yet when this is loaded at boot.
@@ -67,7 +67,10 @@ table inet vitals {
 
   counter host_from_out { packets 0 bytes 0 }
   counter host_from_data { packets 0 bytes 0 }
+  counter host_from_edge { packets 0 bytes 0 }
+  counter host_from_proxy { packets 0 bytes 0 }
   counter data_to_elsewhere { packets 0 bytes 0 }
+  counter proxy_to_elsewhere { packets 0 bytes 0 }
 
   # Packets that the server passes on, to the internet or to a container.
   chain forward {
@@ -78,21 +81,31 @@ table inet vitals {
     iifname "vitals-data" oifname "vitals-data" accept
     iifname "vitals-data" counter name data_to_elsewhere drop
 
-    iifname "vitals-out" ip daddr @own4 counter name own_address drop
-    iifname "vitals-out" ip daddr @blocked4 drop
-    iifname "vitals-out" ip6 daddr @blocked6 drop
+    # Caddy and the API.
+    iifname "vitals-proxy" oifname "vitals-proxy" accept
+    iifname "vitals-proxy" counter name proxy_to_elsewhere drop
+
+    # Caddy answers every caller, also one with a private address. It can't start
+    # a connection to one, because the first packet is not a reply.
+    iifname "vitals-edge" ct state established,related accept
+
+    iifname { "vitals-out", "vitals-edge" } ip daddr @own4 counter name own_address drop
+    iifname { "vitals-out", "vitals-edge" } ip daddr @blocked4 drop
+    iifname { "vitals-out", "vitals-edge" } ip6 daddr @blocked6 drop
   }
 
   # Packets for the server itself, on any of its addresses.
   chain input {
     type filter hook input priority filter - 10; policy accept;
 
-    iifname != { "vitals-out", "vitals-data" } accept
+    iifname != { "vitals-out", "vitals-data", "vitals-edge", "vitals-proxy" } accept
     # Replies, if the server itself connected to a container.
     ct state established,related accept
     # How a container finds its IPv6 gateway. Without it, IPv6 stops working.
     icmpv6 type { nd-router-solicit, nd-neighbor-solicit, nd-neighbor-advert } accept
     iifname "vitals-out" counter name host_from_out drop
     iifname "vitals-data" counter name host_from_data drop
+    iifname "vitals-edge" counter name host_from_edge drop
+    iifname "vitals-proxy" counter name host_from_proxy drop
   }
 }

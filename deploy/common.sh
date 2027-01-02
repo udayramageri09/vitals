@@ -150,3 +150,31 @@ load_firewall() {
   fi
   nft --file "$rules"
 }
+
+# check_proxy_range: stops if the server already uses addresses from the fixed
+# range in compose.yml. Docker would make the network anyway, and the server could
+# then lose its way to the others. For its other networks, Docker itself chooses
+# ranges that are free.
+check_proxy_range() {
+  local range first bits routes route target
+  range=$(sed -n 's/^ *- subnet: //p' "$deploy/compose.yml")
+  ipv4_number "${range%/*}" || stop 'compose.yml has no range for the network "proxy".'
+  first=$number
+  routes=$(ip -4 -oneline route show table all) || stop 'The networks of this server could not be read.'
+  while read -r route; do
+    # The network itself, if it is already there.
+    if [[ $route =~ \ dev\ vitals-proxy( |$) ]]; then continue; fi
+    # A line may start with a word, such as "local". "default" has no address.
+    if [[ ! $route =~ ^([a-z]+ )?([0-9.]+)(/([0-9]+))?( |$) ]]; then continue; fi
+    target=${BASH_REMATCH[2]}
+    bits=${BASH_REMATCH[4]:-32}
+    ipv4_number "$target" || continue
+    # They overlap if they are the same up to the shorter of both lengths.
+    if [ "${range#*/}" -lt "$bits" ]; then bits=${range#*/}; fi
+    if [ $((first >> (32 - bits))) = $((number >> (32 - bits))) ]; then
+      stop "The server already has a network that overlaps with $range:
+  $route
+Nothing was built or started. Choose another range for \"proxy\" in deploy/compose.yml."
+    fi
+  done <<<"$routes"
+}
